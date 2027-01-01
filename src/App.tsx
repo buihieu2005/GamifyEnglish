@@ -36,6 +36,8 @@ import {
   Flame,
   Wand2,
   Loader2,
+  BarChart3,
+  Download,
 } from 'lucide-react';
 import type {
   BulkDraftRow,
@@ -43,6 +45,8 @@ import type {
   Flashcard,
   FsrsGrade,
   FsrsMemoryState,
+  RecallMode,
+  ReviewLogEntry,
   SmartFilter,
   VectorSource,
 } from './types';
@@ -59,6 +63,8 @@ import { normalizeTags } from './lib/csv';
 import { speakEnglish } from './lib/speech';
 import { sanitizeSvg } from './lib/svg';
 import { fetchAiStatus, generateAiVector } from './lib/aiVector';
+import { computeAnalytics, formatLocalDayKey } from './lib/analytics';
+import type { ParsedBackupResult } from './lib/exportImport';
 import {
   buildInterleavedQueue,
   createInitialFsrsState,
@@ -79,6 +85,8 @@ import { DeckModal } from './components/DeckModal';
 import { CardEditorModal } from './components/CardEditorModal';
 import { BulkImportModal } from './components/BulkImportModal';
 import { StudyMode } from './components/StudyMode';
+import { AnalyticsDashboard } from './components/AnalyticsDashboard';
+import { ExportImportModal } from './components/ExportImportModal';
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -86,8 +94,10 @@ export default function App() {
 
   const [decks, setDecks] = useState<Deck[]>([]);
   const [cards, setCards] = useState<Flashcard[]>([]);
+  const [reviewLogs, setReviewLogs] = useState<ReviewLogEntry[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
 
+  const [activeView, setActiveView] = useState<'library' | 'analytics'>('library');
   const [selectedDeckId, setSelectedDeckId] = useState<string | null>(null);
   const [smartFilter, setSmartFilter] = useState<SmartFilter>('all');
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
@@ -102,6 +112,7 @@ export default function App() {
   const [showCardModal, setShowCardModal] = useState(false);
   const [editingCard, setEditingCard] = useState<Flashcard | null>(null);
   const [showBulkModal, setShowBulkModal] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
 
   const [serverGeminiConfigured, setServerGeminiConfigured] = useState(false);
   const [sessionGeminiKey, setSessionGeminiKey] = useState('');
@@ -120,6 +131,7 @@ export default function App() {
   const [previewCards, setPreviewCards] = useState<Flashcard[]>(
     () => buildPreviewShowcase().cards
   );
+  const [previewLogs, setPreviewLogs] = useState<ReviewLogEntry[]>([]);
   const previewDecks = useMemo(() => buildPreviewShowcase().decks, []);
 
   useEffect(() => {
@@ -131,12 +143,15 @@ export default function App() {
   useEffect(() => {
     let unsubDecks: Unsubscribe | null = null;
     let unsubCards: Unsubscribe | null = null;
+    let unsubLogs: Unsubscribe | null = null;
 
     const unsubAuth = onAuthStateChanged(auth, (currentUser) => {
       unsubDecks?.();
       unsubCards?.();
+      unsubLogs?.();
       unsubDecks = null;
       unsubCards = null;
+      unsubLogs = null;
 
       setUser(currentUser);
       setAuthReady(true);
@@ -144,6 +159,7 @@ export default function App() {
       if (!currentUser) {
         setDecks([]);
         setCards([]);
+        setReviewLogs([]);
         setDataLoading(false);
         return;
       }
@@ -155,6 +171,10 @@ export default function App() {
       );
       const cardsQuery = query(
         collection(db, 'cards'),
+        where('ownerId', '==', currentUser.uid)
+      );
+      const logsQuery = query(
+        collection(db, 'reviewLogs'),
         where('ownerId', '==', currentUser.uid)
       );
 
@@ -222,11 +242,41 @@ export default function App() {
           handleFirestoreError(err, OperationType.LIST, 'cards');
         }
       );
+
+      unsubLogs = onSnapshot(
+        logsQuery,
+        (snap) => {
+          const loaded: ReviewLogEntry[] = snap.docs.map((d) => {
+            const data = d.data();
+            const gradeNum = Number(data.grade || 3);
+            const grade: FsrsGrade =
+              gradeNum === 1 || gradeNum === 2 || gradeNum === 3 || gradeNum === 4
+                ? gradeNum
+                : 3;
+            return {
+              id: d.id,
+              ownerId: String(data.ownerId || ''),
+              cardId: String(data.cardId || ''),
+              deckId: String(data.deckId || ''),
+              grade,
+              dayKey: String(data.dayKey || ''),
+              recallMode: data.recallMode === 'type' ? 'type' : 'flip',
+              accuracy: Number(data.accuracy ?? -1),
+              createdAt: data.createdAt?.toDate?.() || null,
+            };
+          });
+          setReviewLogs(loaded);
+        },
+        (err) => {
+          handleFirestoreError(err, OperationType.LIST, 'reviewLogs');
+        }
+      );
     });
 
     return () => {
       unsubDecks?.();
       unsubCards?.();
+      unsubLogs?.();
       unsubAuth();
     };
   }, []);
@@ -234,6 +284,7 @@ export default function App() {
   const isPreviewMode = authReady && !user;
   const activeDecks = isPreviewMode ? previewDecks : decks;
   const activeCards = isPreviewMode ? previewCards : cards;
+  const activeLogs = isPreviewMode ? previewLogs : reviewLogs;
 
   const ensureAuthenticatedUser = async (): Promise<User | null> => {
     if (auth.currentUser) return auth.currentUser;
@@ -456,29 +507,33 @@ export default function App() {
       : await ensureAtLeastOneDeck(activeUser.uid);
 
     try {
-      const batch = writeBatch(db);
       const initialFsrs = serializeFsrsForFirestore(createInitialFsrsState());
-
-      for (const row of payload.rows) {
-        const ref = doc(collection(db, 'cards'));
-        const mergedTags = normalizeTags([...payload.defaultTags, ...row.tags]);
-        batch.set(ref, {
-          ownerId: activeUser.uid,
-          deckId: resolvedDeckId,
-          sentence: row.sentence.slice(0, 300),
-          note: row.note.slice(0, 400),
-          tags: mergedTags,
-          vectorSvg: '',
-          vectorSource: 'none',
-          visualPrompt: '',
-          reviewCount: 0,
-          mastered: false,
-          fsrs: initialFsrs,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      const CHUNK = 400;
+      for (let start = 0; start < payload.rows.length; start += CHUNK) {
+        const batch = writeBatch(db);
+        const slice = payload.rows.slice(start, start + CHUNK);
+        for (const row of slice) {
+          const ref = doc(collection(db, 'cards'));
+          const mergedTags = normalizeTags([...payload.defaultTags, ...row.tags]);
+          batch.set(ref, {
+            ownerId: activeUser.uid,
+            deckId: resolvedDeckId,
+            sentence: row.sentence.slice(0, 300),
+            note: row.note.slice(0, 400),
+            tags: mergedTags,
+            vectorSvg: '',
+            vectorSource: 'none',
+            visualPrompt: '',
+            reviewCount: 0,
+            mastered: false,
+            fsrs: initialFsrs,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
       }
-      await batch.commit();
+      setActiveView('library');
       setSmartFilter('missing-visual');
       setSelectedDeckId(null);
       setBanner({
@@ -487,6 +542,75 @@ export default function App() {
       });
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'cards');
+    }
+  };
+
+  const handleRestoreBackup = async (parsed: ParsedBackupResult) => {
+    const activeUser = await ensureAuthenticatedUser();
+    if (!activeUser) throw new Error('Sign in with Google to restore a backup.');
+
+    try {
+      const deckIdByName = new Map<string, string>();
+      decks.forEach((d) => deckIdByName.set(d.name.trim().toLowerCase(), d.id));
+
+      // Create any decks missing from the user's account first
+      const missingDecks = parsed.decks.filter(
+        (d) => !deckIdByName.has(d.name.trim().toLowerCase())
+      );
+      if (missingDecks.length > 0) {
+        const deckBatch = writeBatch(db);
+        for (const d of missingDecks) {
+          const ref = doc(collection(db, 'decks'));
+          deckIdByName.set(d.name.trim().toLowerCase(), ref.id);
+          deckBatch.set(ref, {
+            ownerId: activeUser.uid,
+            name: d.name.slice(0, 80),
+            description: d.description.slice(0, 240),
+            color: d.color,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await deckBatch.commit();
+      }
+
+      // Write cards in safe chunks (<= 400 per Firestore batch)
+      const initialFsrs = serializeFsrsForFirestore(createInitialFsrsState());
+      const CHUNK = 400;
+      for (let start = 0; start < parsed.cards.length; start += CHUNK) {
+        const cardBatch = writeBatch(db);
+        const slice = parsed.cards.slice(start, start + CHUNK);
+        for (const card of slice) {
+          const targetDeckId =
+            deckIdByName.get(card.deckName.trim().toLowerCase()) ||
+            Array.from(deckIdByName.values())[0];
+          const ref = doc(collection(db, 'cards'));
+          cardBatch.set(ref, {
+            ownerId: activeUser.uid,
+            deckId: targetDeckId,
+            sentence: card.sentence,
+            note: card.note,
+            tags: card.tags,
+            vectorSvg: card.vectorSvg,
+            vectorSource: card.vectorSource,
+            visualPrompt: card.visualPrompt,
+            reviewCount: 0,
+            mastered: false,
+            fsrs: initialFsrs,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await cardBatch.commit();
+      }
+
+      setActiveView('library');
+      setBanner({
+        type: 'info',
+        message: `Restored ${parsed.cards.length} flashcard${parsed.cards.length === 1 ? '' : 's'} from backup!`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'decks/cards');
     }
   };
 
@@ -549,10 +673,12 @@ export default function App() {
 
   const handleGradeCard = async (
     card: Flashcard,
-    _grade: FsrsGrade,
-    nextFsrs: FsrsMemoryState
+    grade: FsrsGrade,
+    nextFsrs: FsrsMemoryState,
+    meta: { recallMode: RecallMode; accuracy: number }
   ) => {
     const graduated = nextFsrs.state === 2 && nextFsrs.scheduledDays >= 1;
+    const dayKey = formatLocalDayKey(new Date());
 
     if (!auth.currentUser || card.id.startsWith('preview-')) {
       setPreviewCards((prev) =>
@@ -567,19 +693,46 @@ export default function App() {
             : c
         )
       );
+      setPreviewLogs((prev) => [
+        ...prev,
+        {
+          id: `preview-log-${Date.now()}-${Math.random()}`,
+          ownerId: '',
+          cardId: card.id,
+          deckId: card.deckId,
+          grade,
+          dayKey,
+          recallMode: meta.recallMode,
+          accuracy: meta.accuracy,
+          createdAt: new Date(),
+        },
+      ]);
       return;
     }
 
     try {
-      await updateDoc(doc(db, 'cards', card.id), {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'cards', card.id), {
         reviewCount: increment(1),
         mastered: graduated,
         fsrs: serializeFsrsForFirestore(nextFsrs),
         visualPrompt: card.visualPrompt || '',
         updatedAt: serverTimestamp(),
       });
+      const logRef = doc(collection(db, 'reviewLogs'));
+      batch.set(logRef, {
+        ownerId: auth.currentUser.uid,
+        cardId: card.id,
+        deckId: card.deckId,
+        grade,
+        dayKey,
+        recallMode: meta.recallMode,
+        accuracy: meta.recallMode === 'type' ? Math.max(0, Math.min(100, Math.round(meta.accuracy))) : -1,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `cards/${card.id}`);
+      handleFirestoreError(err, OperationType.WRITE, `cards/${card.id}`);
     }
   };
 
@@ -634,6 +787,11 @@ export default function App() {
     return { total, due, mastered, practice: total - mastered, leeches, missingVisual };
   }, [activeCards]);
 
+  const analytics = useMemo(
+    () => computeAnalytics(activeDecks, activeCards, activeLogs),
+    [activeDecks, activeCards, activeLogs]
+  );
+
   const openNewCardModal = () => {
     setEditingCard(null);
     setShowCardModal(true);
@@ -644,6 +802,16 @@ export default function App() {
     setStudySession({
       cards: dueCards,
       label: 'Due Today · Interleaved Queue',
+    });
+  };
+
+  const startDeckStudy = (deckId: string) => {
+    const deckCards = activeCards.filter((c) => c.deckId === deckId);
+    if (deckCards.length === 0) return;
+    const deckName = deckMap.get(deckId)?.name || 'Deck';
+    setStudySession({
+      cards: buildInterleavedQueue(deckCards, new Date()),
+      label: `Deck: ${deckName}`,
     });
   };
 
@@ -661,21 +829,69 @@ export default function App() {
       {/* Top Navigation */}
       <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-sm">
-              <BookOpen className="h-5 w-5" />
+          <div className="flex items-center gap-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-sm">
+                <BookOpen className="h-5 w-5" />
+              </div>
+              <div>
+                <h1 className="text-lg font-extrabold tracking-tight text-slate-900">
+                  GamifyEnglish
+                </h1>
+                <p className="text-xs font-medium text-slate-500">
+                  Visual Sentence Flashcards
+                </p>
+              </div>
             </div>
-            <div>
-              <h1 className="text-lg font-extrabold tracking-tight text-slate-900">
-                GamifyEnglish
-              </h1>
-              <p className="text-xs font-medium text-slate-500">
-                Visual Sentence Flashcards
-              </p>
-            </div>
+
+            {!studySession && (
+              <nav className="hidden rounded-xl bg-slate-100 p-1 sm:inline-flex">
+                <button
+                  type="button"
+                  onClick={() => setActiveView('library')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                    activeView === 'library'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  Library
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveView('analytics')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                    activeView === 'analytics'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <BarChart3 className="h-3.5 w-3.5" />
+                  Analytics
+                </button>
+              </nav>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Compact Streak Flame Pill */}
+            {!studySession && (
+              <button
+                type="button"
+                onClick={() => setActiveView('analytics')}
+                title="View study streak & mastery analytics"
+                className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-2 text-xs font-extrabold transition ${
+                  analytics.currentStreak > 0
+                    ? 'bg-amber-50 text-amber-700 ring-1 ring-amber-200 hover:bg-amber-100'
+                    : 'bg-slate-100 text-slate-500 hover:bg-slate-200/70'
+                }`}
+              >
+                <Flame className="h-3.5 w-3.5" />
+                {analytics.currentStreak}d
+              </button>
+            )}
+
             {!studySession && dueCards.length > 0 && (
               <button
                 type="button"
@@ -688,6 +904,7 @@ export default function App() {
             )}
 
             {!studySession &&
+              activeView === 'library' &&
               filteredCards.length > 0 &&
               (selectedDeckId || selectedTag || smartFilter !== 'all' || dueCards.length === 0) && (
                 <button
@@ -713,10 +930,18 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setShowBulkModal(true)}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 shadow-sm ring-1 ring-slate-200 transition hover:bg-slate-50"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3 py-2 text-sm font-semibold text-slate-700 shadow-sm ring-1 ring-slate-200 transition hover:bg-slate-50"
                 >
                   <Upload className="h-4 w-4" />
-                  Bulk Import
+                  Import
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowExportModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3 py-2 text-sm font-semibold text-slate-700 shadow-sm ring-1 ring-slate-200 transition hover:bg-slate-50"
+                  title="Export or restore library backup"
+                >
+                  <Download className="h-4 w-4" />
                 </button>
               </>
             )}
@@ -746,6 +971,36 @@ export default function App() {
             )}
           </div>
         </div>
+
+        {/* Mobile View Switcher */}
+        {!studySession && (
+          <div className="flex border-t border-slate-100 px-4 py-2 sm:hidden">
+            <div className="grid w-full grid-cols-2 rounded-xl bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setActiveView('library')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-bold ${
+                  activeView === 'library' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                Library
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveView('analytics')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-bold ${
+                  activeView === 'analytics'
+                    ? 'bg-white text-indigo-700 shadow-sm'
+                    : 'text-slate-600'
+                }`}
+              >
+                <BarChart3 className="h-3.5 w-3.5" />
+                Analytics
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Alert / Status Banner */}
@@ -799,6 +1054,20 @@ export default function App() {
             setEditingCard(card);
             setShowCardModal(true);
           }}
+        />
+      ) : activeView === 'analytics' ? (
+        <AnalyticsDashboard
+          analytics={analytics}
+          totalCards={activeCards.length}
+          dueCount={dueCards.length}
+          onStartDueStudy={startDueStudy}
+          onStudyDeck={startDeckStudy}
+          onOpenLeeches={() => {
+            setActiveView('library');
+            setSelectedDeckId(null);
+            setSmartFilter('leeches');
+          }}
+          onOpenExport={() => setShowExportModal(true)}
         />
       ) : (
         <div className="mx-auto grid max-w-7xl gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12">
@@ -1005,14 +1274,14 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 p-5 text-white shadow-md">
                 <div className="max-w-xl">
                   <p className="text-xs font-bold uppercase tracking-wider text-indigo-200">
-                    AI Vector Studio &amp; Spaced Repetition
+                    Visual English Memory Studio
                   </p>
                   <h2 className="mt-0.5 text-lg font-extrabold">
                     See the illustration. Recall or type the English sentence.
                   </h2>
                   <p className="mt-1 text-xs leading-relaxed text-indigo-100">
-                    Try Study Due right now, test the AI Vector Studio in Add Card, or sign in
-                    with Google to save your own decks and batch-generate illustrations.
+                    Practice Study Due, explore Analytics &amp; the AI Vector Studio right now, or
+                    sign in with Google to sync your decks and study streak across devices.
                   </p>
                 </div>
                 <button
@@ -1089,8 +1358,8 @@ export default function App() {
                   Your visual flashcard library is ready
                 </h2>
                 <p className="mt-1.5 max-w-md text-sm text-slate-500">
-                  Start with 6 illustrated English sentences across Daily Life, Travel, and Work, or
-                  import your own list and auto-generate vector visuals.
+                  Start with 6 illustrated English sentences across Daily Life, Travel, and Work,
+                  import your own list, or restore a JSON backup.
                 </p>
                 <div className="mt-6 flex flex-wrap justify-center gap-3">
                   <button
@@ -1309,6 +1578,15 @@ export default function App() {
           defaultDeckId={selectedDeckId || activeDecks[0]?.id || ''}
           onClose={() => setShowBulkModal(false)}
           onImport={handleBulkImport}
+        />
+      )}
+
+      {showExportModal && (
+        <ExportImportModal
+          decks={activeDecks}
+          cards={activeCards}
+          onClose={() => setShowExportModal(false)}
+          onRestoreBackup={handleRestoreBackup}
         />
       )}
     </div>
