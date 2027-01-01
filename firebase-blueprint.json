@@ -1,0 +1,134 @@
+{
+  "entities": {
+    "Deck": {
+      "title": "Flashcard Deck",
+      "description": "A user-owned category or folder grouping related English sentence flashcards.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the deck owner.",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the deck.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional short summary of the deck topic.",
+          "maxLength": 240
+        },
+        "color": {
+          "type": "string",
+          "description": "Hex accent color for the deck badge.",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the deck was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the deck was last updated."
+        }
+      },
+      "required": ["ownerId", "name", "description", "color", "createdAt", "updatedAt"]
+    },
+    "Card": {
+      "title": "Visual English Flashcard",
+      "description": "A two-sided flashcard pairing a sanitized SVG vector illustration with an English sentence.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the card owner.",
+          "maxLength": 128
+        },
+        "deckId": {
+          "type": "string",
+          "description": "ID of the deck this card belongs to.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "sentence": {
+          "type": "string",
+          "description": "Target English sentence on the back of the flashcard.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional grammar tip, context, or translation note.",
+          "maxLength": 400
+        },
+        "tags": {
+          "type": "array",
+          "description": "Categorization tags (max 10 tags, each 1-32 characters).",
+          "maxItems": 10,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32
+          }
+        },
+        "vectorSvg": {
+          "type": "string",
+          "description": "Sanitized SVG vector markup displayed on the front side (empty if pending visual).",
+          "maxLength": 100000
+        },
+        "vectorSource": {
+          "type": "string",
+          "description": "Origin of the vector artwork.",
+          "enum": ["upload", "paste", "gallery", "ai", "none"]
+        },
+        "reviewCount": {
+          "type": "integer",
+          "description": "Number of times the learner has reviewed this card.",
+          "minimum": 0
+        },
+        "mastered": {
+          "type": "boolean",
+          "description": "Whether the learner marked this card as confidently recalled."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the card was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the card was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "deckId",
+        "sentence",
+        "note",
+        "tags",
+        "vectorSvg",
+        "vectorSource",
+        "reviewCount",
+        "mastered",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/decks/{deckId}": {
+      "schema": "Deck",
+      "description": "Top-level collection of user-owned flashcard decks, scoped by ownerId."
+    },
+    "/cards/{cardId}": {
+      "schema": "Card",
+      "description": "Top-level collection of user-owned visual English flashcards, scoped by ownerId."
+    }
+  }
+}
