@@ -15,7 +15,13 @@ import {
   Send,
   Headphones,
 } from 'lucide-react';
-import type { Deck, Flashcard, FsrsGrade, FsrsMemoryState } from '../types';
+import type {
+  Deck,
+  Flashcard,
+  FsrsGrade,
+  FsrsMemoryState,
+  RecallMode,
+} from '../types';
 import { SvgStage } from './SvgStage';
 import { speakEnglish, stopSpeech } from '../lib/speech';
 import { buildFirstLetterHint, buildWordCountHint } from '../lib/csv';
@@ -38,7 +44,8 @@ interface StudyModeProps {
   onGradeCard: (
     card: Flashcard,
     grade: FsrsGrade,
-    nextFsrs: FsrsMemoryState
+    nextFsrs: FsrsMemoryState,
+    meta: { recallMode: RecallMode; accuracy: number }
   ) => Promise<void>;
   onEditCard?: (card: Flashcard) => void;
 }
@@ -202,7 +209,12 @@ export function StudyMode({
     try {
       const now = new Date();
       const nextFsrs = applyReviewGrade(currentCard.fsrs, grade, now);
-      await onGradeCard(currentCard, grade, nextFsrs);
+      const effectiveMode: RecallMode = diffResult ? 'type' : 'flip';
+      const accuracy = diffResult ? diffResult.accuracy : -1;
+      await onGradeCard(currentCard, grade, nextFsrs, {
+        recallMode: effectiveMode,
+        accuracy,
+      });
 
       setSessionCounts((prev) => ({ ...prev, [grade]: prev[grade] + 1 }));
 

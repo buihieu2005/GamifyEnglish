@@ -2,6 +2,7 @@ export type VectorSource = 'upload' | 'paste' | 'gallery' | 'ai' | 'none';
 
 export type FsrsCardStateCode = 0 | 1 | 2 | 3; // 0=New, 1=Learning, 2=Review, 3=Relearning
 export type FsrsGrade = 1 | 2 | 3 | 4; // 1=Again, 2=Hard, 3=Good, 4=Easy
+export type RecallMode = 'flip' | 'type';
 
 export interface FsrsMemoryState {
   due: Date;
@@ -40,6 +41,18 @@ export interface Flashcard {
   fsrs: FsrsMemoryState;
   createdAt: Date | null;
   updatedAt: Date | null;
+}
+
+export interface ReviewLogEntry {
+  id: string;
+  ownerId: string;
+  cardId: string;
+  deckId: string;
+  grade: FsrsGrade;
+  dayKey: string; // YYYY-MM-DD (local date)
+  recallMode: RecallMode;
+  accuracy: number; // -1 for flip mode, 0..100 for type recall
+  createdAt: Date | null;
 }
 
 export type SmartFilter =

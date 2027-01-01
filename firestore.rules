@@ -18,11 +18,21 @@ rules_version = '2';
 //   - vectorSvg: string (required, 0..100000 chars; empty iff vectorSource == 'none')
 //   - vectorSource: string (required, enum: 'upload' | 'paste' | 'gallery' | 'ai' | 'none')
 //   - visualPrompt: string (required, 0..500 chars)
-//   - reviewCount: int (required, 0 on create, monotonic +0 or +1 on update)
+//   - reviewCount: int (required, 0 on create, monotonic +0 or +1 on update, <= 100000)
 //   - mastered: bool (required, false on create)
 //   - fsrs: map (required, exact 9 keys: due, stability, difficulty, scheduledDays, learningSteps, reps, lapses, state, lastReview)
 //   - createdAt: timestamp (required, immutable, == request.time on create)
 //   - updatedAt: timestamp (required, == request.time on create/update)
+//
+// Collection /reviewLogs/{logId}:
+//   - ownerId: string (required, immutable, 1..128 chars, == request.auth.uid)
+//   - cardId: string (required, 1..64 chars, must reference an owned /cards/{cardId} in deckId)
+//   - deckId: string (required, 1..64 chars, must reference an owned /decks/{deckId})
+//   - grade: int (required, 1..4)
+//   - dayKey: string (required, YYYY-MM-DD)
+//   - recallMode: string (required, 'flip' | 'type')
+//   - accuracy: int (required, -1 for 'flip', 0..100 for 'type')
+//   - createdAt: timestamp (required, == request.time on create)
 //
 // Access Matrix:
 // Collection /decks/{deckId}:
@@ -34,6 +44,11 @@ rules_version = '2';
 //   - get, list, delete: owner only (resource.data.ownerId == request.auth.uid)
 //   - create: authenticated user creating own card in an owned deck with valid schema and initial FSRS state
 //   - update: owner only; mutable fields: deckId (owned), sentence, note, tags, vectorSvg, vectorSource, visualPrompt, reviewCount (+0/+1), mastered, fsrs (monotonic reps/lapses +0/+1), updatedAt
+//
+// Collection /reviewLogs/{logId}:
+//   - get, list, delete: owner only (resource.data.ownerId == request.auth.uid)
+//   - create: authenticated user logging a review on their own card & deck with valid schema
+//   - update: denied (append-only review history)
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -97,6 +112,15 @@ service cloud.firestore {
         && deckId.size() <= 64
         && existsAfter(/databases/$(database)/documents/decks/$(deckId))
         && getAfter(/databases/$(database)/documents/decks/$(deckId)).data.ownerId == request.auth.uid;
+    }
+
+    function isCardOwnedInDeckAfter(cardId, deckId) {
+      return cardId is string
+        && cardId.size() >= 1
+        && cardId.size() <= 64
+        && existsAfter(/databases/$(database)/documents/cards/$(cardId))
+        && getAfter(/databases/$(database)/documents/cards/$(cardId)).data.ownerId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/cards/$(cardId)).data.deckId == deckId;
     }
 
     function isValidVectorPair(svg, source) {
@@ -233,6 +257,50 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidReviewLog(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'cardId',
+          'deckId',
+          'grade',
+          'dayKey',
+          'recallMode',
+          'accuracy',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'cardId',
+          'deckId',
+          'grade',
+          'dayKey',
+          'recallMode',
+          'accuracy',
+          'createdAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.cardId is string
+        && data.cardId.size() >= 1
+        && data.cardId.size() <= 64
+        && data.deckId is string
+        && data.deckId.size() >= 1
+        && data.deckId.size() <= 64
+        && data.grade is int
+        && data.grade >= 1
+        && data.grade <= 4
+        && data.dayKey is string
+        && data.dayKey.size() == 10
+        && data.dayKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.recallMode is string
+        && data.recallMode in ['flip', 'type']
+        && data.accuracy is int
+        && ((data.recallMode == 'flip' && data.accuracy == -1)
+          || (data.recallMode == 'type' && data.accuracy >= 0 && data.accuracy <= 100))
+        && data.createdAt is timestamp;
+    }
+
     match /decks/{deckId} {
       allow get, list: if isDocOwner();
       allow create: if isAuthenticated()
@@ -269,6 +337,18 @@ service cloud.firestore {
         && request.resource.data.fsrs.lapses >= prevFsrsLapses()
         && request.resource.data.fsrs.lapses <= prevFsrsLapses() + 1
         && request.resource.data.updatedAt == request.time;
+      allow delete: if isDocOwner();
+    }
+
+    match /reviewLogs/{logId} {
+      allow get, list: if isDocOwner();
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidReviewLog(request.resource.data)
+        && isDeckOwnedAfter(request.resource.data.deckId)
+        && isCardOwnedInDeckAfter(request.resource.data.cardId, request.resource.data.deckId)
+        && request.resource.data.createdAt == request.time;
+      allow update: if false;
       allow delete: if isDocOwner();
     }
   }
