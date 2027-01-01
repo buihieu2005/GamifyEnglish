@@ -1,4 +1,5 @@
 import type { Deck, Flashcard, VectorPreset } from '../types';
+import { createInitialFsrsState } from '../lib/fsrs';
 
 export const VECTOR_PRESETS: VectorPreset[] = [
   {
@@ -274,6 +275,7 @@ export function buildPreviewShowcase(): { decks: Deck[]; cards: Flashcard[] } {
     vectorSource: 'gallery',
     reviewCount: 0,
     mastered: false,
+    fsrs: createInitialFsrsState(),
     createdAt: null,
     updatedAt: null,
   }));

@@ -41,7 +41,7 @@
     },
     "Card": {
       "title": "Visual English Flashcard",
-      "description": "A two-sided flashcard pairing a sanitized SVG vector illustration with an English sentence.",
+      "description": "A two-sided flashcard pairing a sanitized SVG vector illustration with an English sentence and FSRS spaced-repetition memory state.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -88,12 +88,38 @@
         },
         "reviewCount": {
           "type": "integer",
-          "description": "Number of times the learner has reviewed this card.",
+          "description": "Total number of times the learner has reviewed this card.",
           "minimum": 0
         },
         "mastered": {
           "type": "boolean",
-          "description": "Whether the learner marked this card as confidently recalled."
+          "description": "Whether the card has graduated into FSRS review state."
+        },
+        "fsrs": {
+          "type": "object",
+          "description": "FSRS spaced-repetition scheduling state.",
+          "properties": {
+            "due": { "type": "string", "format": "date-time" },
+            "stability": { "type": "number", "minimum": 0, "maximum": 100000 },
+            "difficulty": { "type": "number", "minimum": 0, "maximum": 15 },
+            "scheduledDays": { "type": "number", "minimum": 0, "maximum": 36500 },
+            "learningSteps": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "reps": { "type": "integer", "minimum": 0, "maximum": 100000 },
+            "lapses": { "type": "integer", "minimum": 0, "maximum": 100000 },
+            "state": { "type": "integer", "minimum": 0, "maximum": 3 },
+            "lastReview": { "type": ["string", "null"], "format": "date-time" }
+          },
+          "required": [
+            "due",
+            "stability",
+            "difficulty",
+            "scheduledDays",
+            "learningSteps",
+            "reps",
+            "lapses",
+            "state",
+            "lastReview"
+          ]
         },
         "createdAt": {
           "type": "string",
@@ -116,6 +142,7 @@
         "vectorSource",
         "reviewCount",
         "mastered",
+        "fsrs",
         "createdAt",
         "updatedAt"
       ]
@@ -128,7 +155,7 @@
     },
     "/cards/{cardId}": {
       "schema": "Card",
-      "description": "Top-level collection of user-owned visual English flashcards, scoped by ownerId."
+      "description": "Top-level collection of user-owned visual English flashcards with FSRS state, scoped by ownerId."
     }
   }
 }
