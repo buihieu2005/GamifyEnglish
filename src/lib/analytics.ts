@@ -45,6 +45,8 @@ export interface AnalyticsSnapshot {
   retentionRate: number | null; // null if no reviews in last 30 days
   avgTypeAccuracy: number | null;
   typeReviewCount: number;
+  avgSpeakAccuracy: number | null;
+  speakReviewCount: number;
   masteryPct: number;
   stateBreakdown: {
     newCount: number;
@@ -125,12 +127,20 @@ export function computeAnalytics(
       ? Math.round((retainedCount / recentLogs.length) * 100)
       : null;
 
-  // Type-to-Recall average accuracy
+  // Type-to-Recall and Speak-to-Recall average accuracy
   const typeLogs = logs.filter((l) => l.recallMode === 'type' && l.accuracy >= 0);
   const avgTypeAccuracy =
     typeLogs.length > 0
       ? Math.round(
           typeLogs.reduce((sum, l) => sum + l.accuracy, 0) / typeLogs.length
+        )
+      : null;
+
+  const speakLogs = logs.filter((l) => l.recallMode === 'speak' && l.accuracy >= 0);
+  const avgSpeakAccuracy =
+    speakLogs.length > 0
+      ? Math.round(
+          speakLogs.reduce((sum, l) => sum + l.accuracy, 0) / speakLogs.length
         )
       : null;
 
@@ -218,6 +228,8 @@ export function computeAnalytics(
     retentionRate,
     avgTypeAccuracy,
     typeReviewCount: typeLogs.length,
+    avgSpeakAccuracy,
+    speakReviewCount: speakLogs.length,
     masteryPct,
     stateBreakdown: {
       newCount,

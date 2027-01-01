@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   ChevronLeft,
@@ -14,6 +14,9 @@ import {
   Pencil,
   Send,
   Headphones,
+  Mic,
+  MicOff,
+  Square,
 } from 'lucide-react';
 import type {
   Deck,
@@ -24,6 +27,12 @@ import type {
 } from '../types';
 import { SvgStage } from './SvgStage';
 import { speakEnglish, stopSpeech } from '../lib/speech';
+import {
+  createSpeechSession,
+  isSpeechRecognitionSupported,
+  type SpeechAccent,
+  type SpeechSessionHandle,
+} from '../lib/speechRecognition';
 import { buildFirstLetterHint, buildWordCountHint } from '../lib/csv';
 import {
   applyReviewGrade,
@@ -88,9 +97,20 @@ export function StudyMode({
   const [index, setIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
   const [hintLevel, setHintLevel] = useState<0 | 1 | 2 | 3>(0);
-  const [recallMode, setRecallMode] = useState<'flip' | 'type'>('flip');
+  const [recallMode, setRecallMode] = useState<RecallMode>('flip');
   const [typedInput, setTypedInput] = useState('');
   const [diffResult, setDiffResult] = useState<RecallDiffResult | null>(null);
+  const [diffSource, setDiffSource] = useState<'type' | 'speak' | null>(null);
+
+  // Microphone Speak-to-Recall state
+  const speechSupported = useMemo(() => isSpeechRecognitionSupported(), []);
+  const [speechAccent, setSpeechAccent] = useState<SpeechAccent>('en-US');
+  const [listening, setListening] = useState(false);
+  const [spokenTranscript, setSpokenTranscript] = useState('');
+  const [interimTranscript, setInterimTranscript] = useState('');
+  const [micError, setMicError] = useState<string | null>(null);
+  const speechSessionRef = useRef<SpeechSessionHandle | null>(null);
+
   const [autoPlayAudio, setAutoPlayAudio] = useState(true);
   const [speaking, setSpeaking] = useState(false);
   const [grading, setGrading] = useState(false);
@@ -106,13 +126,34 @@ export function StudyMode({
 
   const deckMap = useMemo(() => new Map(decks.map((d) => [d.id, d])), [decks]);
 
+  const stopMicrophone = (abort = true) => {
+    if (speechSessionRef.current) {
+      if (abort) speechSessionRef.current.abort();
+      else speechSessionRef.current.stop();
+      speechSessionRef.current = null;
+    }
+    setListening(false);
+  };
+
   useEffect(() => {
+    return () => {
+      stopMicrophone(true);
+      stopSpeech();
+    };
+  }, []);
+
+  useEffect(() => {
+    stopMicrophone(true);
     setQueue(cards);
     setIndex(0);
     setFlipped(false);
     setHintLevel(0);
     setTypedInput('');
+    setSpokenTranscript('');
+    setInterimTranscript('');
+    setMicError(null);
     setDiffResult(null);
+    setDiffSource(null);
     setCompleted(false);
     setSessionCounts({ 1: 0, 2: 0, 3: 0, 4: 0 });
     setRequeuedIds(new Set());
@@ -126,7 +167,7 @@ export function StudyMode({
   }, [currentCard]);
 
   useEffect(() => {
-    if (flipped && autoPlayAudio && currentCard) {
+    if (flipped && autoPlayAudio && currentCard && !listening) {
       speakEnglish(currentCard.sentence, {
         rate: 0.96,
         onStart: () => setSpeaking(true),
@@ -134,17 +175,23 @@ export function StudyMode({
       });
     }
     return () => stopSpeech();
-  }, [flipped, autoPlayAudio, currentCard]);
+  }, [flipped, autoPlayAudio, currentCard, listening]);
 
   const resetCardTurn = () => {
+    stopMicrophone(true);
     setFlipped(false);
     setHintLevel(0);
     setTypedInput('');
+    setSpokenTranscript('');
+    setInterimTranscript('');
+    setMicError(null);
     setDiffResult(null);
+    setDiffSource(null);
   };
 
   const goNext = (customLength?: number) => {
     stopSpeech();
+    stopMicrophone(true);
     const len = customLength ?? queue.length;
     if (index + 1 >= len) {
       setCompleted(true);
@@ -156,6 +203,7 @@ export function StudyMode({
 
   const goPrev = () => {
     stopSpeech();
+    stopMicrophone(true);
     if (index > 0) {
       setIndex((i) => i - 1);
       resetCardTurn();
@@ -164,6 +212,7 @@ export function StudyMode({
 
   const handleShuffle = () => {
     stopSpeech();
+    stopMicrophone(true);
     const copy = [...queue];
     for (let i = copy.length - 1; i > 0; i -= 1) {
       const j = Math.floor(Math.random() * (i + 1));
@@ -180,6 +229,7 @@ export function StudyMode({
     const nextLevel = hintLevel === 3 ? 0 : ((hintLevel + 1) as 0 | 1 | 2 | 3);
     setHintLevel(nextLevel);
     if (nextLevel === 3) {
+      stopMicrophone(true);
       const nudge = extractAudioNudgePhrase(currentCard.sentence);
       if (nudge) {
         speakEnglish(nudge, {
@@ -191,25 +241,93 @@ export function StudyMode({
     }
   };
 
-  const handleCheckTyped = (e?: FormEvent) => {
-    e?.preventDefault();
+  const evaluateTranscriptAndFlip = (transcript: string, source: 'type' | 'speak') => {
     if (!currentCard) return;
-    if (typedInput.trim()) {
-      setDiffResult(compareSentenceRecall(typedInput, currentCard.sentence));
+    const cleaned = transcript.trim();
+    if (cleaned) {
+      setDiffResult(compareSentenceRecall(cleaned, currentCard.sentence));
+      setDiffSource(source);
     } else {
       setDiffResult(null);
+      setDiffSource(null);
     }
     setFlipped(true);
+  };
+
+  const handleCheckTyped = (e?: FormEvent) => {
+    e?.preventDefault();
+    evaluateTranscriptAndFlip(typedInput, 'type');
+  };
+
+  const handleToggleMicrophone = (autoFlipOnComplete = true) => {
+    if (!currentCard) return;
+    if (listening) {
+      stopMicrophone(false);
+      return;
+    }
+
+    if (!speechSupported) {
+      setMicError(
+        'Voice recognition requires Chrome, Edge, or Safari. You can still practice with Type Recall or Flip mode.'
+      );
+      return;
+    }
+
+    setMicError(null);
+    setSpokenTranscript('');
+    setInterimTranscript('');
+
+    const session = createSpeechSession({
+      lang: speechAccent,
+      onStart: () => setListening(true),
+      onTranscript: ({ finalText, interimText }) => {
+        setSpokenTranscript(finalText);
+        setInterimTranscript(interimText);
+      },
+      onComplete: (finalTranscript) => {
+        setSpokenTranscript(finalTranscript);
+        setInterimTranscript('');
+        if (autoFlipOnComplete) {
+          evaluateTranscriptAndFlip(finalTranscript, 'speak');
+        } else {
+          setDiffResult(compareSentenceRecall(finalTranscript, currentCard.sentence));
+          setDiffSource('speak');
+        }
+      },
+      onError: (friendlyMessage) => {
+        setMicError(friendlyMessage);
+        setListening(false);
+      },
+      onEnd: () => {
+        setListening(false);
+        speechSessionRef.current = null;
+      },
+    });
+
+    if (!session) {
+      setMicError('Speech recognition is unavailable in this browser.');
+      return;
+    }
+
+    speechSessionRef.current = session;
+    session.start();
+  };
+
+  const handleSwitchRecallMode = (mode: RecallMode) => {
+    stopMicrophone(true);
+    setMicError(null);
+    setRecallMode(mode);
   };
 
   const handleGrade = async (grade: FsrsGrade) => {
     if (!currentCard || grading) return;
     setGrading(true);
     stopSpeech();
+    stopMicrophone(true);
     try {
       const now = new Date();
       const nextFsrs = applyReviewGrade(currentCard.fsrs, grade, now);
-      const effectiveMode: RecallMode = diffResult ? 'type' : 'flip';
+      const effectiveMode: RecallMode = diffResult && diffSource ? diffSource : 'flip';
       const accuracy = diffResult ? diffResult.accuracy : -1;
       await onGradeCard(currentCard, grade, nextFsrs, {
         recallMode: effectiveMode,
@@ -225,15 +343,19 @@ export function StudyMode({
         mastered: nextFsrs.state === 2 && nextFsrs.scheduledDays >= 1,
       };
 
-      // Active re-testing: re-queue "Again" cards once at the end of the session
+      // Active re-testing: always refresh every queue entry for this card so Previous/Practice Again
+      // never submit stale FSRS counters, and re-queue "Again" cards once at the end of the session.
       let nextQueueLength = queue.length;
       if (grade === 1 && !requeuedIds.has(currentCard.id)) {
         setRequeuedIds((prev) => new Set(prev).add(currentCard.id));
-        setQueue((prev) => [...prev, updatedCard]);
+        setQueue((prev) => [
+          ...prev.map((c) => (c.id === currentCard.id ? updatedCard : c)),
+          updatedCard,
+        ]);
         nextQueueLength = queue.length + 1;
       } else {
         setQueue((prev) =>
-          prev.map((c, idx) => (idx === index ? updatedCard : c))
+          prev.map((c) => (c.id === currentCard.id ? updatedCard : c))
         );
       }
 
@@ -251,6 +373,7 @@ export function StudyMode({
 
       if (e.key === 'Escape') {
         stopSpeech();
+        stopMicrophone(true);
         onExit();
         return;
       }
@@ -260,7 +383,11 @@ export function StudyMode({
         e.preventDefault();
         if (!flipped && recallMode === 'type' && typedInput.trim()) {
           handleCheckTyped();
+        } else if (!flipped && recallMode === 'speak' && (spokenTranscript || interimTranscript)) {
+          stopMicrophone(true);
+          evaluateTranscriptAndFlip(`${spokenTranscript} ${interimTranscript}`, 'speak');
         } else {
+          stopMicrophone(true);
           setFlipped((v) => !v);
         }
       } else if (e.key === 'ArrowRight') {
@@ -269,7 +396,15 @@ export function StudyMode({
         goPrev();
       } else if (e.key.toLowerCase() === 'h' && !flipped) {
         handleCycleHint();
+      } else if (e.key.toLowerCase() === 'm') {
+        if (!flipped) {
+          if (recallMode !== 'speak') setRecallMode('speak');
+          handleToggleMicrophone(true);
+        } else {
+          handleToggleMicrophone(false);
+        }
       } else if (e.key.toLowerCase() === 'a' && currentCard) {
+        stopMicrophone(true);
         speakEnglish(currentCard.sentence, {
           rate: 0.96,
           onStart: () => setSpeaking(true),
@@ -290,6 +425,7 @@ export function StudyMode({
   const deck = deckMap.get(currentCard.deckId);
   const leech = isCardLeech(currentCard);
   const nudgePhrase = extractAudioNudgePhrase(currentCard.sentence);
+  const liveCombinedSpeech = `${spokenTranscript} ${interimTranscript}`.trim();
   const progressPct = Math.round(
     ((index + (completed ? 1 : 0)) / Math.max(queue.length, 1)) * 100
   );
@@ -342,7 +478,10 @@ export function StudyMode({
           <button
             type="button"
             onClick={() => {
-              setQueue(cards);
+              const latestById = new Map<string, Flashcard>();
+              queue.forEach((c) => latestById.set(c.id, c));
+              const freshQueue = cards.map((c) => latestById.get(c.id) || c);
+              setQueue(freshQueue);
               setIndex(0);
               resetCardTurn();
               setCompleted(false);
@@ -376,6 +515,7 @@ export function StudyMode({
             type="button"
             onClick={() => {
               stopSpeech();
+              stopMicrophone(true);
               onExit();
             }}
             className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-sm font-semibold text-slate-600 transition hover:bg-slate-200/70 hover:text-slate-900"
@@ -383,17 +523,17 @@ export function StudyMode({
             <ArrowLeft className="h-4 w-4" />
             Exit
           </button>
-          <span className="hidden text-xs font-bold uppercase tracking-wider text-slate-400 sm:inline">
+          <span className="hidden text-xs font-bold uppercase tracking-wider text-slate-400 md:inline">
             {sessionLabel}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-600">
-          {/* Flip vs Type-to-Recall Switch */}
+          {/* 3-Way Recall Mode Switch: Flip | Type | Speak */}
           <div className="inline-flex rounded-xl bg-slate-200/70 p-0.5">
             <button
               type="button"
-              onClick={() => setRecallMode('flip')}
+              onClick={() => handleSwitchRecallMode('flip')}
               className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
                 recallMode === 'flip'
                   ? 'bg-white text-indigo-700 shadow-sm'
@@ -405,7 +545,7 @@ export function StudyMode({
             </button>
             <button
               type="button"
-              onClick={() => setRecallMode('type')}
+              onClick={() => handleSwitchRecallMode('type')}
               className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
                 recallMode === 'type'
                   ? 'bg-white text-indigo-700 shadow-sm'
@@ -413,7 +553,19 @@ export function StudyMode({
               }`}
             >
               <Keyboard className="h-3.5 w-3.5" />
-              Type Recall
+              Type
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchRecallMode('speak')}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                recallMode === 'speak'
+                  ? 'bg-white text-rose-600 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Mic className="h-3.5 w-3.5" />
+              Speak
             </button>
           </div>
 
@@ -473,11 +625,12 @@ export function StudyMode({
         </div>
       )}
 
-      {/* 3D Flip Flashcard Stage (CSS Grid stack avoids clipping tall diffs) */}
+      {/* 3D Flip Flashcard Stage */}
       <div className="perspective-1200 w-full">
         <div
           onClick={() => {
             if (recallMode === 'flip' || flipped) {
+              stopMicrophone(true);
               setFlipped((v) => !v);
             }
           }}
@@ -485,8 +638,8 @@ export function StudyMode({
             recallMode === 'flip' || flipped ? 'cursor-pointer' : ''
           } ${flipped ? 'rotate-y-180' : ''}`}
         >
-          {/* FRONT: Pure Vector Visual + 3-Level Hint Ladder + Optional Type-to-Recall */}
-          <div className="backface-hidden col-start-1 row-start-1 flex min-h-[410px] flex-col justify-between rounded-3xl bg-white p-6 shadow-card ring-1 ring-slate-200/80 sm:p-8">
+          {/* FRONT: Pure Vector Visual + 3-Level Hint Ladder + Optional Type / Speak Recall */}
+          <div className="backface-hidden col-start-1 row-start-1 flex min-h-[420px] flex-col justify-between rounded-3xl bg-white p-6 shadow-card ring-1 ring-slate-200/80 sm:p-8">
             <div className="flex items-center justify-between gap-2">
               {deck ? (
                 <span className="inline-flex items-center gap-2 rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
@@ -506,7 +659,11 @@ export function StudyMode({
                   </span>
                 )}
                 <span className="rounded-full bg-indigo-50 px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-indigo-600">
-                  Visual Recall
+                  {recallMode === 'speak'
+                    ? 'Speak Recall'
+                    : recallMode === 'type'
+                      ? 'Type Recall'
+                      : 'Visual Recall'}
                 </span>
               </div>
             </div>
@@ -514,7 +671,7 @@ export function StudyMode({
             <div className="my-4 flex flex-1 items-center justify-center">
               <SvgStage
                 svg={currentCard.vectorSvg}
-                className="h-52 w-full max-w-md rounded-2xl sm:h-60"
+                className="h-48 w-full max-w-md rounded-2xl sm:h-56"
                 emptyLabel="No visual attached yet — flip to practice"
               />
             </div>
@@ -597,6 +754,109 @@ export function StudyMode({
                 </form>
               )}
 
+              {/* Microphone Speak-to-Recall Panel */}
+              {recallMode === 'speak' && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50/90 p-3.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleMicrophone(true)}
+                        className={`relative inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-bold text-white shadow-sm transition ${
+                          listening
+                            ? 'bg-rose-600 ring-4 ring-rose-200 hover:bg-rose-700'
+                            : 'bg-indigo-600 hover:bg-indigo-700'
+                        }`}
+                      >
+                        {listening ? (
+                          <>
+                            <Square className="h-3.5 w-3.5 fill-current" />
+                            Stop &amp; Check (M)
+                          </>
+                        ) : (
+                          <>
+                            <Mic className="h-4 w-4" />
+                            Tap to Speak (M)
+                          </>
+                        )}
+                      </button>
+
+                      {/* Accent Selector */}
+                      <div className="inline-flex rounded-lg bg-white p-0.5 text-[11px] font-bold shadow-sm ring-1 ring-slate-200">
+                        <button
+                          type="button"
+                          onClick={() => setSpeechAccent('en-US')}
+                          className={`rounded-md px-2 py-1 transition ${
+                            speechAccent === 'en-US'
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          US
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSpeechAccent('en-GB')}
+                          className={`rounded-md px-2 py-1 transition ${
+                            speechAccent === 'en-GB'
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          UK
+                        </button>
+                      </div>
+                    </div>
+
+                    {liveCombinedSpeech && !listening && (
+                      <button
+                        type="button"
+                        onClick={() => evaluateTranscriptAndFlip(liveCombinedSpeech, 'speak')}
+                        className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        Check Result
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Live Transcript Preview */}
+                  <div className="min-h-[44px] rounded-xl bg-white px-3.5 py-2.5 text-sm ring-1 ring-slate-200/80">
+                    {listening && !liveCombinedSpeech ? (
+                      <span className="inline-flex items-center gap-2 font-medium text-rose-600">
+                        <span className="h-2 w-2 animate-ping rounded-full bg-rose-500" />
+                        Listening... say the English sentence aloud
+                      </span>
+                    ) : liveCombinedSpeech ? (
+                      <p className="font-semibold text-slate-900">
+                        {spokenTranscript}{' '}
+                        {interimTranscript && (
+                          <span className="font-normal text-slate-400">
+                            {interimTranscript}
+                          </span>
+                        )}
+                      </p>
+                    ) : (
+                      <span className="text-xs text-slate-400">
+                        {speechSupported
+                          ? 'Look at the illustration, press M (or tap the mic), and speak the full English sentence.'
+                          : 'Speech recognition is not supported in this browser. Switch to Type or Flip mode.'}
+                      </span>
+                    )}
+                  </div>
+
+                  {micError && (
+                    <div className="flex items-center gap-2 rounded-xl bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+                      <MicOff className="h-4 w-4 shrink-0" />
+                      <span>{micError}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <button
                   type="button"
@@ -616,25 +876,45 @@ export function StudyMode({
                         : 'Hide Hints (H)'}
                 </button>
                 <span className="font-medium">
-                  {recallMode === 'type'
-                    ? 'Type your recall above, or click Reveal below'
-                    : 'Click card or press Space to reveal'}
+                  {recallMode === 'speak'
+                    ? 'Press M to speak aloud, or Space to reveal'
+                    : recallMode === 'type'
+                      ? 'Type your recall above, or click Reveal below'
+                      : 'Click card or press Space to reveal'}
                 </span>
               </div>
             </div>
           </div>
 
-          {/* BACK: English Sentence + Optional Recall Diff + Memory Note + Audio */}
-          <div className="backface-hidden rotate-y-180 col-start-1 row-start-1 flex min-h-[410px] flex-col justify-between rounded-3xl bg-white p-6 shadow-card ring-1 ring-indigo-200/90 sm:p-8">
+          {/* BACK: English Sentence + Word-by-Word Spoken/Typed Diff + Audio Shadowing */}
+          <div className="backface-hidden rotate-y-180 col-start-1 row-start-1 flex min-h-[420px] flex-col justify-between rounded-3xl bg-white p-6 shadow-card ring-1 ring-indigo-200/90 sm:p-8">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="rounded-full bg-emerald-50 px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-emerald-700">
                 English Sentence
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {speechSupported && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleMicrophone(false);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                      listening
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-rose-50 text-rose-700 hover:bg-rose-100'
+                    }`}
+                  >
+                    <Mic className="h-3.5 w-3.5" />
+                    {listening ? 'Listening...' : 'Shadow & Re-Speak (M)'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
+                    stopMicrophone(true);
                     speakEnglish(currentCard.sentence, {
                       rate: 0.96,
                       onStart: () => setSpeaking(true),
@@ -654,6 +934,7 @@ export function StudyMode({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
+                    stopMicrophone(true);
                     speakEnglish(currentCard.sentence, {
                       rate: 0.72,
                       onStart: () => setSpeaking(true),
@@ -672,14 +953,22 @@ export function StudyMode({
                 {currentCard.sentence}
               </p>
 
-              {/* Word-by-Word Recall Diff Result */}
+              {/* Word-by-Word Spoken or Typed Recall Diff Result */}
               {diffResult && (
                 <div
                   onClick={(e) => e.stopPropagation()}
                   className="mx-auto max-w-xl rounded-2xl bg-slate-50 p-4 text-left ring-1 ring-slate-200"
                 >
-                  <div className="mb-2.5 flex items-center justify-between text-xs font-bold">
-                    <span className="text-slate-700">{diffResult.summaryLabel}</span>
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
+                    <span className="inline-flex items-center gap-1.5 text-slate-700">
+                      {diffSource === 'speak' ? (
+                        <Mic className="h-3.5 w-3.5 text-rose-500" />
+                      ) : (
+                        <Keyboard className="h-3.5 w-3.5 text-indigo-500" />
+                      )}
+                      {diffSource === 'speak' ? 'Spoken Recall · ' : 'Typed Recall · '}
+                      {diffResult.summaryLabel}
+                    </span>
                     <span
                       className={`rounded-full px-2.5 py-0.5 ${
                         diffResult.accuracy >= 85
@@ -709,7 +998,7 @@ export function StudyMode({
                           <span
                             key={`t-${i}`}
                             className="rounded-lg bg-amber-100 px-2 py-0.5 text-amber-900"
-                            title={`You typed "${tok.typedWord}"`}
+                            title={`Heard/typed "${tok.typedWord}"`}
                           >
                             <span className="line-through opacity-60">
                               {tok.typedWord}
@@ -821,16 +1110,24 @@ export function StudyMode({
 
             <button
               type="button"
-              onClick={() =>
-                recallMode === 'type' && typedInput.trim()
-                  ? handleCheckTyped()
-                  : setFlipped(true)
-              }
+              onClick={() => {
+                if (recallMode === 'type' && typedInput.trim()) {
+                  handleCheckTyped();
+                } else if (recallMode === 'speak' && liveCombinedSpeech) {
+                  stopMicrophone(true);
+                  evaluateTranscriptAndFlip(liveCombinedSpeech, 'speak');
+                } else {
+                  stopMicrophone(true);
+                  setFlipped(true);
+                }
+              }}
               className="rounded-xl bg-indigo-600 px-6 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700"
             >
               {recallMode === 'type' && typedInput.trim()
                 ? 'Check & Reveal'
-                : 'Reveal Sentence (Space)'}
+                : recallMode === 'speak' && liveCombinedSpeech
+                  ? 'Check Speech & Reveal'
+                  : 'Reveal Sentence (Space)'}
             </button>
 
             <button

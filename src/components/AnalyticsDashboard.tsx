@@ -165,17 +165,25 @@ export function AnalyticsDashboard({
             </span>
             <span className="text-sm font-semibold text-slate-500">logged</span>
           </div>
-          <p className="mt-1.5 text-xs font-medium text-slate-500">
-            {analytics.avgTypeAccuracy !== null ? (
-              <>
+          <div className="mt-1.5 space-y-0.5 text-xs font-medium text-slate-500">
+            {analytics.avgSpeakAccuracy !== null && (
+              <p>
+                Speak-Recall avg:{' '}
+                <strong className="text-indigo-700">{analytics.avgSpeakAccuracy}%</strong> (
+                {analytics.speakReviewCount})
+              </p>
+            )}
+            {analytics.avgTypeAccuracy !== null && (
+              <p>
                 Type-Recall avg:{' '}
                 <strong className="text-violet-700">{analytics.avgTypeAccuracy}%</strong> (
                 {analytics.typeReviewCount})
-              </>
-            ) : (
-              'Try Type Recall mode to track precision'
+              </p>
             )}
-          </p>
+            {analytics.avgSpeakAccuracy === null && analytics.avgTypeAccuracy === null && (
+              <p>Try Speak or Type Recall to track precision</p>
+            )}
+          </div>
         </div>
       </div>
 

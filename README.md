@@ -32,6 +32,11 @@ Visual English sentence flashcards powered by cognitive memory science, AI vecto
   - **Average Type-to-Recall Accuracy** tracking.
 - **Export & Backup**: Export your entire library or a single deck as a full **JSON backup** (including SVG artwork and visual prompts) or **CSV**, and restore/merge JSON backups anytime with automatic SVG sanitization.
 
+### Phase 5 — Microphone Speak-to-Recall Practice
+- **Voice Production Mode (`Speak`)**: Look at the text-free illustration, tap the microphone (or press `M`), and speak the full English sentence aloud with live streaming speech recognition (`en-US` / `en-GB` accent switch).
+- **Word-by-Word Pronunciation & Recall Diff**: Compares your spoken transcript against the target sentence (green = exact, amber = close word/pronunciation slip, red = missed word, strikethrough = extra word), suggests the matching FSRS grade, and tracks **Speak-Recall average precision** on the Analytics Dashboard.
+- **Shadow & Re-Speak**: Listen to native pronunciation (`A`) on the back of the card and immediately re-test speaking it (`M`).
+
 ## Development
 
 ```bash

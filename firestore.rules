@@ -26,12 +26,12 @@ rules_version = '2';
 //
 // Collection /reviewLogs/{logId}:
 //   - ownerId: string (required, immutable, 1..128 chars, == request.auth.uid)
-//   - cardId: string (required, 1..64 chars, must reference an owned /cards/{cardId} in deckId)
+//   - cardId: string (required, 1..64 chars, must reference an owned /cards/{cardId} updated in the same batch)
 //   - deckId: string (required, 1..64 chars, must reference an owned /decks/{deckId})
 //   - grade: int (required, 1..4)
-//   - dayKey: string (required, YYYY-MM-DD)
-//   - recallMode: string (required, 'flip' | 'type')
-//   - accuracy: int (required, -1 for 'flip', 0..100 for 'type')
+//   - dayKey: string (required, valid calendar YYYY-MM-DD)
+//   - recallMode: string (required, 'flip' | 'type' | 'speak')
+//   - accuracy: int (required, -1 for 'flip', 0..100 for 'type' or 'speak')
 //   - createdAt: timestamp (required, == request.time on create)
 //
 // Access Matrix:
@@ -47,7 +47,7 @@ rules_version = '2';
 //
 // Collection /reviewLogs/{logId}:
 //   - get, list, delete: owner only (resource.data.ownerId == request.auth.uid)
-//   - create: authenticated user logging a review on their own card & deck with valid schema
+//   - create: authenticated user logging a review atomically alongside an owned card update
 //   - update: denied (append-only review history)
 
 service cloud.firestore {
@@ -114,13 +114,24 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/decks/$(deckId)).data.ownerId == request.auth.uid;
     }
 
-    function isCardOwnedInDeckAfter(cardId, deckId) {
+    function isCardReviewedAtomically(cardId, deckId) {
       return cardId is string
         && cardId.size() >= 1
         && cardId.size() <= 64
+        && exists(/databases/$(database)/documents/cards/$(cardId))
         && existsAfter(/databases/$(database)/documents/cards/$(cardId))
         && getAfter(/databases/$(database)/documents/cards/$(cardId)).data.ownerId == request.auth.uid
-        && getAfter(/databases/$(database)/documents/cards/$(cardId)).data.deckId == deckId;
+        && getAfter(/databases/$(database)/documents/cards/$(cardId)).data.deckId == deckId
+        && getAfter(/databases/$(database)/documents/cards/$(cardId)).data.updatedAt == request.time
+        && (
+          ((!('reviewCount' in get(/databases/$(database)/documents/cards/$(cardId)).data)
+              || !(get(/databases/$(database)/documents/cards/$(cardId)).data.reviewCount is int))
+            && getAfter(/databases/$(database)/documents/cards/$(cardId)).data.reviewCount == 1)
+          || ('reviewCount' in get(/databases/$(database)/documents/cards/$(cardId)).data
+            && get(/databases/$(database)/documents/cards/$(cardId)).data.reviewCount is int
+            && getAfter(/databases/$(database)/documents/cards/$(cardId)).data.reviewCount
+              == get(/databases/$(database)/documents/cards/$(cardId)).data.reviewCount + 1)
+        );
     }
 
     function isValidVectorPair(svg, source) {
@@ -190,16 +201,25 @@ service cloud.firestore {
         && f.lastReview == null;
     }
 
-    function prevReviewCount() {
-      return resource.data.get('reviewCount', 0);
+    function isReviewCountMonotonic() {
+      return ((!('reviewCount' in resource.data) || !(resource.data.reviewCount is int))
+          && request.resource.data.reviewCount <= 1)
+        || ('reviewCount' in resource.data
+          && resource.data.reviewCount is int
+          && request.resource.data.reviewCount >= resource.data.reviewCount
+          && request.resource.data.reviewCount <= resource.data.reviewCount + 1);
     }
 
-    function prevFsrsReps() {
-      return resource.data.get('fsrs', {'reps': 0}).get('reps', 0);
-    }
-
-    function prevFsrsLapses() {
-      return resource.data.get('fsrs', {'lapses': 0}).get('lapses', 0);
+    function isFsrsCountersMonotonic() {
+      return ((!('fsrs' in resource.data) || !(resource.data.fsrs is map))
+          && request.resource.data.fsrs.reps <= 1
+          && request.resource.data.fsrs.lapses <= 1)
+        || ('fsrs' in resource.data
+          && resource.data.fsrs is map
+          && request.resource.data.fsrs.reps >= resource.data.fsrs.get('reps', 0)
+          && request.resource.data.fsrs.reps <= resource.data.fsrs.get('reps', 0) + 1
+          && request.resource.data.fsrs.lapses >= resource.data.fsrs.get('lapses', 0)
+          && request.resource.data.fsrs.lapses <= resource.data.fsrs.get('lapses', 0) + 1);
     }
 
     function isValidCard(data) {
@@ -292,12 +312,12 @@ service cloud.firestore {
         && data.grade <= 4
         && data.dayKey is string
         && data.dayKey.size() == 10
-        && data.dayKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.dayKey.matches('^(19|20)[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')
         && data.recallMode is string
-        && data.recallMode in ['flip', 'type']
+        && data.recallMode in ['flip', 'type', 'speak']
         && data.accuracy is int
         && ((data.recallMode == 'flip' && data.accuracy == -1)
-          || (data.recallMode == 'type' && data.accuracy >= 0 && data.accuracy <= 100))
+          || (data.recallMode in ['type', 'speak'] && data.accuracy >= 0 && data.accuracy <= 100))
         && data.createdAt is timestamp;
     }
 
@@ -330,12 +350,8 @@ service cloud.firestore {
         && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
         && isValidCard(request.resource.data)
         && isDeckOwnedAfter(request.resource.data.deckId)
-        && request.resource.data.reviewCount >= prevReviewCount()
-        && request.resource.data.reviewCount <= prevReviewCount() + 1
-        && request.resource.data.fsrs.reps >= prevFsrsReps()
-        && request.resource.data.fsrs.reps <= prevFsrsReps() + 1
-        && request.resource.data.fsrs.lapses >= prevFsrsLapses()
-        && request.resource.data.fsrs.lapses <= prevFsrsLapses() + 1
+        && isReviewCountMonotonic()
+        && isFsrsCountersMonotonic()
         && request.resource.data.updatedAt == request.time;
       allow delete: if isDocOwner();
     }
@@ -346,7 +362,7 @@ service cloud.firestore {
         && request.resource.data.ownerId == request.auth.uid
         && isValidReviewLog(request.resource.data)
         && isDeckOwnedAfter(request.resource.data.deckId)
-        && isCardOwnedInDeckAfter(request.resource.data.cardId, request.resource.data.deckId)
+        && isCardReviewedAtomically(request.resource.data.cardId, request.resource.data.deckId)
         && request.resource.data.createdAt == request.time;
       allow update: if false;
       allow delete: if isDocOwner();
