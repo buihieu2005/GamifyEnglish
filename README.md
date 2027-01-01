@@ -1,6 +1,6 @@
 # GamifyEnglish
 
-Visual English sentence flashcards powered by cognitive memory science: see a vector illustration on the front, recall or type the full English sentence on the back, and review on an adaptive spaced-repetition schedule.
+Visual English sentence flashcards powered by cognitive memory science and AI-generated vector art: see a text-free illustration on the front, recall or type the full English sentence on the back, and review on an adaptive spaced-repetition schedule.
 
 ## Implemented Features
 
@@ -11,18 +11,20 @@ Visual English sentence flashcards powered by cognitive memory science: see a ve
 - **Cloud Sync**: Google Sign-In and Firestore persistence across devices.
 
 ### Phase 2 — Memory Science Engine
-- **Adaptive Spaced Repetition (`ts-fsrs`)**:
-  - 4-grade recall rating bar (`1` Again, `2` Hard, `3` Good, `4` Easy) showing exact dynamically calculated next-review intervals.
-  - Persistent per-card FSRS memory state (`due`, `stability`, `difficulty`, `scheduledDays`, `learningSteps`, `reps`, `lapses`, `state`, `lastReview`).
-  - **Interleaved Due Queue** (`Study Due`) that prioritizes learning/overdue cards and interleaves across decks to strengthen retrieval discrimination.
-  - Active session re-testing: cards rated **Again** are automatically re-queued before the session finishes.
-- **3-Level Progressive Hint Ladder** (`H`):
-  1. Word-count blanks (`___ ___ ___`)
-  2. First-letter lexical cues (`I c_____ l___ t____ ...`)
-  3. Opening anchor chunk + Web Speech **Audio Nudge**
-- **Type-to-Recall Production Mode**:
-  - Type the English sentence directly from the visual illustration and get a word-by-word LCS diff (exact matches in green, typos in amber with expected spelling, missing words in red, extra words crossed out) plus an accuracy score and suggested FSRS grade.
-- **Leech Detection**: Automatically flags cards missed 3+ times (`Leeches` view & study coaching callout) so learners can strengthen the visual cue or memory note.
+- **Adaptive Spaced Repetition (`ts-fsrs`)**: 4-grade recall bar (`1` Again, `2` Hard, `3` Good, `4` Easy) with live next-interval previews, persistent FSRS memory state, Interleaved Due Queue, and automatic session re-testing of missed cards.
+- **3-Level Progressive Hint Ladder** (`H`): Word blanks → First-letter cues → Opening anchor chunk + Web Speech **Audio Nudge**.
+- **Type-to-Recall Production Mode**: Word-by-word LCS diff checker with fuzzy typo highlighting, match accuracy %, and suggested FSRS grade.
+- **Leech Detection**: Automatically surfaces cards missed 3+ times for visual/note reinforcement.
+
+### Phase 3 — AI Vector Studio
+- **AI Vector Generation Pipeline** (`POST /api/ai/generate-vector`):
+  - Powered by `@google/genai` (`gemini-helium`) when configured via `GEMINI_API_KEY` or a signed-in user's session-only Gemini key, with Firebase Admin ID-token verification and defense-in-depth server-side SVG sanitization (stripping `<script>`, `<text>`, `<tspan>`, and event handlers so visuals never leak answers).
+  - Built-in **Instant Scene Synthesizer** works out of the box with zero API keys required.
+- **Interactive AI Vector Studio** inside the Card Editor:
+  - 4 illustration style presets (*Flat Editorial*, *Warm Sunset*, *Minimal Line*, *Cozy Night*).
+  - Custom scene tweak input + one-click **Regenerate** + persisted `visualPrompt`.
+  - One-click **Suggested Tags** and **Memory Note** auto-fill chips.
+- **Batch Missing Visuals Generator**: After bulk-importing English sentences, click **Generate Missing Visuals** to automatically illustrate, tag, and annotate every card lacking artwork.
 
 ## Development
 
@@ -42,5 +44,5 @@ npm start
 
 - **Phase 1 (Done)**: Core Flashcard MVP, Deck/Tag management, sanitized SVG upload/paste, Bulk Import, 3D Flip Study Mode & Web Speech audio, Firestore persistence.
 - **Phase 2 (Done)**: `ts-fsrs` spaced-repetition scheduler, Interleaved Due Queue, 3-level Hint Ladder with Audio Nudge, Type-to-Recall word diff checker, and Leech detection.
-- **Phase 3 (Next)**: AI Vector Studio (scene prompt expansion + AI SVG generation + auto-tagging).
-- **Phase 4**: Mastery analytics, daily streaks, and deck export.
+- **Phase 3 (Done)**: AI Vector Studio (`@google/genai` + Instant Scene Synthesizer), style presets, custom scene tweaks, auto-tagging/notes, and Batch Missing Visuals generation.
+- **Phase 4 (Next)**: Mastery analytics dashboard, daily study streaks, and JSON/CSV deck export.

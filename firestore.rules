@@ -17,6 +17,7 @@ rules_version = '2';
 //   - tags: list<string> (required, 0..10 unique items, each 1..32 chars)
 //   - vectorSvg: string (required, 0..100000 chars; empty iff vectorSource == 'none')
 //   - vectorSource: string (required, enum: 'upload' | 'paste' | 'gallery' | 'ai' | 'none')
+//   - visualPrompt: string (required, 0..500 chars)
 //   - reviewCount: int (required, 0 on create, monotonic +0 or +1 on update)
 //   - mastered: bool (required, false on create)
 //   - fsrs: map (required, exact 9 keys: due, stability, difficulty, scheduledDays, learningSteps, reps, lapses, state, lastReview)
@@ -32,7 +33,7 @@ rules_version = '2';
 // Collection /cards/{cardId}:
 //   - get, list, delete: owner only (resource.data.ownerId == request.auth.uid)
 //   - create: authenticated user creating own card in an owned deck with valid schema and initial FSRS state
-//   - update: owner only; mutable fields: deckId (owned), sentence, note, tags, vectorSvg, vectorSource, reviewCount (+0/+1), mastered, fsrs (monotonic reps/lapses +0/+1), updatedAt
+//   - update: owner only; mutable fields: deckId (owned), sentence, note, tags, vectorSvg, vectorSource, visualPrompt, reviewCount (+0/+1), mastered, fsrs (monotonic reps/lapses +0/+1), updatedAt
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -165,6 +166,10 @@ service cloud.firestore {
         && f.lastReview == null;
     }
 
+    function prevReviewCount() {
+      return resource.data.get('reviewCount', 0);
+    }
+
     function prevFsrsReps() {
       return resource.data.get('fsrs', {'reps': 0}).get('reps', 0);
     }
@@ -182,6 +187,7 @@ service cloud.firestore {
           'tags',
           'vectorSvg',
           'vectorSource',
+          'visualPrompt',
           'reviewCount',
           'mastered',
           'fsrs',
@@ -196,6 +202,7 @@ service cloud.firestore {
           'tags',
           'vectorSvg',
           'vectorSource',
+          'visualPrompt',
           'reviewCount',
           'mastered',
           'fsrs',
@@ -215,8 +222,11 @@ service cloud.firestore {
         && data.note.size() <= 400
         && isValidTagList(data.tags)
         && isValidVectorPair(data.vectorSvg, data.vectorSource)
+        && data.visualPrompt is string
+        && data.visualPrompt.size() <= 500
         && data.reviewCount is int
         && data.reviewCount >= 0
+        && data.reviewCount <= 100000
         && data.mastered is bool
         && isValidFsrs(data.fsrs)
         && data.createdAt is timestamp
@@ -252,8 +262,8 @@ service cloud.firestore {
         && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
         && isValidCard(request.resource.data)
         && isDeckOwnedAfter(request.resource.data.deckId)
-        && request.resource.data.reviewCount >= resource.data.reviewCount
-        && request.resource.data.reviewCount <= resource.data.reviewCount + 1
+        && request.resource.data.reviewCount >= prevReviewCount()
+        && request.resource.data.reviewCount <= prevReviewCount() + 1
         && request.resource.data.fsrs.reps >= prevFsrsReps()
         && request.resource.data.fsrs.reps <= prevFsrsReps() + 1
         && request.resource.data.fsrs.lapses >= prevFsrsLapses()

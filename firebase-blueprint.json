@@ -41,7 +41,7 @@
     },
     "Card": {
       "title": "Visual English Flashcard",
-      "description": "A two-sided flashcard pairing a sanitized SVG vector illustration with an English sentence and FSRS spaced-repetition memory state.",
+      "description": "A two-sided flashcard pairing a sanitized SVG vector illustration with an English sentence, AI visual prompt, and FSRS spaced-repetition state.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -85,6 +85,11 @@
           "type": "string",
           "description": "Origin of the vector artwork.",
           "enum": ["upload", "paste", "gallery", "ai", "none"]
+        },
+        "visualPrompt": {
+          "type": "string",
+          "description": "Saved zero-text scene description used to generate or refine the vector illustration.",
+          "maxLength": 500
         },
         "reviewCount": {
           "type": "integer",
@@ -140,6 +145,7 @@
         "tags",
         "vectorSvg",
         "vectorSource",
+        "visualPrompt",
         "reviewCount",
         "mastered",
         "fsrs",
@@ -155,7 +161,7 @@
     },
     "/cards/{cardId}": {
       "schema": "Card",
-      "description": "Top-level collection of user-owned visual English flashcards with FSRS state, scoped by ownerId."
+      "description": "Top-level collection of user-owned visual English flashcards with AI scene prompts and FSRS state, scoped by ownerId."
     }
   }
 }

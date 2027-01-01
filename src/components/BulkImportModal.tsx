@@ -69,7 +69,7 @@ export function BulkImportModal({
     setError(null);
     try {
       await onImport({
-        deckId: deckId || decks[0]?.id || 'default',
+        deckId: deckId || decks[0]?.id || '',
         defaultTags: normalizeTags(defaultTagsText),
         rows: selectedRows,
       });

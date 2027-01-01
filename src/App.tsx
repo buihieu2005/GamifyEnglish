@@ -34,6 +34,8 @@ import {
   Tag,
   Clock,
   Flame,
+  Wand2,
+  Loader2,
 } from 'lucide-react';
 import type {
   BulkDraftRow,
@@ -55,6 +57,8 @@ import {
 } from './lib/firebase';
 import { normalizeTags } from './lib/csv';
 import { speakEnglish } from './lib/speech';
+import { sanitizeSvg } from './lib/svg';
+import { fetchAiStatus, generateAiVector } from './lib/aiVector';
 import {
   buildInterleavedQueue,
   createInitialFsrsState,
@@ -99,6 +103,13 @@ export default function App() {
   const [editingCard, setEditingCard] = useState<Flashcard | null>(null);
   const [showBulkModal, setShowBulkModal] = useState(false);
 
+  const [serverGeminiConfigured, setServerGeminiConfigured] = useState(false);
+  const [sessionGeminiKey, setSessionGeminiKey] = useState('');
+  const [batchGenerating, setBatchGenerating] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+
   const [seedingStarter, setSeedingStarter] = useState(false);
   const [banner, setBanner] = useState<{
     type: 'info' | 'error';
@@ -110,6 +121,12 @@ export default function App() {
     () => buildPreviewShowcase().cards
   );
   const previewDecks = useMemo(() => buildPreviewShowcase().decks, []);
+
+  useEffect(() => {
+    void fetchAiStatus().then((status) => {
+      setServerGeminiConfigured(status.serverGeminiConfigured);
+    });
+  }, []);
 
   useEffect(() => {
     let unsubDecks: Unsubscribe | null = null;
@@ -187,6 +204,7 @@ export default function App() {
                 tags: Array.isArray(data.tags) ? data.tags.map(String) : [],
                 vectorSvg: String(data.vectorSvg || ''),
                 vectorSource: (data.vectorSource || 'none') as VectorSource,
+                visualPrompt: String(data.visualPrompt || ''),
                 reviewCount: Number(data.reviewCount || 0),
                 mastered: Boolean(data.mastered),
                 fsrs: hydrateFsrsFromFirestore(data.fsrs, createdAt),
@@ -285,6 +303,7 @@ export default function App() {
           tags: seedCard.tags,
           vectorSvg: getPresetSvg(seedCard.presetId),
           vectorSource: 'gallery',
+          visualPrompt: '',
           reviewCount: 0,
           mastered: false,
           fsrs: initialFsrs,
@@ -368,14 +387,14 @@ export default function App() {
     tags: string[];
     vectorSvg: string;
     vectorSource: VectorSource;
+    visualPrompt: string;
   }) => {
     const activeUser = await ensureAuthenticatedUser();
     if (!activeUser) throw new Error('Sign in with Google to save flashcards.');
 
-    const resolvedDeckId =
-      payload.deckId && !payload.deckId.startsWith('preview-')
-        ? payload.deckId
-        : await ensureAtLeastOneDeck(activeUser.uid);
+    const resolvedDeckId = decks.some((d) => d.id === payload.deckId)
+      ? payload.deckId
+      : await ensureAtLeastOneDeck(activeUser.uid);
 
     try {
       if (editingCard && !editingCard.id.startsWith('preview-')) {
@@ -386,6 +405,7 @@ export default function App() {
           tags: payload.tags,
           vectorSvg: payload.vectorSvg,
           vectorSource: payload.vectorSource,
+          visualPrompt: payload.visualPrompt,
           fsrs: serializeFsrsForFirestore(editingCard.fsrs),
           updatedAt: serverTimestamp(),
         });
@@ -398,6 +418,7 @@ export default function App() {
           tags: payload.tags,
           vectorSvg: payload.vectorSvg,
           vectorSource: payload.vectorSource,
+          visualPrompt: payload.visualPrompt,
           reviewCount: 0,
           mastered: false,
           fsrs: serializeFsrsForFirestore(createInitialFsrsState()),
@@ -430,10 +451,9 @@ export default function App() {
     const activeUser = await ensureAuthenticatedUser();
     if (!activeUser) throw new Error('Sign in with Google to import flashcards.');
 
-    const resolvedDeckId =
-      payload.deckId && !payload.deckId.startsWith('preview-')
-        ? payload.deckId
-        : await ensureAtLeastOneDeck(activeUser.uid);
+    const resolvedDeckId = decks.some((d) => d.id === payload.deckId)
+      ? payload.deckId
+      : await ensureAtLeastOneDeck(activeUser.uid);
 
     try {
       const batch = writeBatch(db);
@@ -450,6 +470,7 @@ export default function App() {
           tags: mergedTags,
           vectorSvg: '',
           vectorSource: 'none',
+          visualPrompt: '',
           reviewCount: 0,
           mastered: false,
           fsrs: initialFsrs,
@@ -458,12 +479,71 @@ export default function App() {
         });
       }
       await batch.commit();
+      setSmartFilter('missing-visual');
+      setSelectedDeckId(null);
       setBanner({
         type: 'info',
-        message: `Imported ${payload.rows.length} English sentence${payload.rows.length === 1 ? '' : 's'}!`,
+        message: `Imported ${payload.rows.length} sentence${payload.rows.length === 1 ? '' : 's'}! Click "Generate Missing Visuals" below to illustrate them automatically.`,
       });
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'cards');
+    }
+  };
+
+  const handleBatchGenerateMissing = async () => {
+    const activeUser = await ensureAuthenticatedUser();
+    if (!activeUser) return;
+
+    const missing = cards.filter((c) => !c.vectorSvg.trim());
+    if (missing.length === 0) return;
+
+    setBatchGenerating({ done: 0, total: missing.length });
+    setBanner(null);
+
+    let succeeded = 0;
+    try {
+      for (let i = 0; i < missing.length; i += 1) {
+        const card = missing[i];
+        const generated = await generateAiVector({
+          sentence: card.sentence,
+          style: 'flat-editorial',
+          existingNote: card.note,
+          variation: i,
+          sessionGeminiKey,
+        });
+        const clean = sanitizeSvg(generated.svg);
+        if (clean.svg) {
+          const mergedTags = normalizeTags([...card.tags, ...generated.suggestedTags]);
+          await updateDoc(doc(db, 'cards', card.id), {
+            vectorSvg: clean.svg,
+            vectorSource: 'ai',
+            visualPrompt: generated.visualPrompt.slice(0, 500),
+            tags: mergedTags,
+            note: card.note || generated.suggestedNote.slice(0, 400),
+            fsrs: serializeFsrsForFirestore(card.fsrs),
+            updatedAt: serverTimestamp(),
+          });
+          succeeded += 1;
+        }
+        setBatchGenerating({ done: i + 1, total: missing.length });
+      }
+      setBanner({
+        type: 'info',
+        message: `Generated vector illustrations for ${succeeded} of ${missing.length} flashcard${missing.length === 1 ? '' : 's'}!`,
+      });
+      if (smartFilter === 'missing-visual') {
+        setSmartFilter('all');
+      }
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Batch vector generation encountered an error.',
+      });
+    } finally {
+      setBatchGenerating(null);
     }
   };
 
@@ -495,6 +575,7 @@ export default function App() {
         reviewCount: increment(1),
         mastered: graduated,
         fsrs: serializeFsrsForFirestore(nextFsrs),
+        visualPrompt: card.visualPrompt || '',
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
@@ -770,7 +851,7 @@ export default function App() {
                     label: 'Missing Visuals',
                     count: stats.missingVisual,
                     icon: ImageOff,
-                    accent: '',
+                    accent: stats.missingVisual > 0 ? 'bg-violet-100 text-violet-800' : '',
                   },
                 ].map((item) => {
                   const Icon = item.icon;
@@ -924,15 +1005,14 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 p-5 text-white shadow-md">
                 <div className="max-w-xl">
                   <p className="text-xs font-bold uppercase tracking-wider text-indigo-200">
-                    Interactive Spaced-Repetition Showcase
+                    AI Vector Studio &amp; Spaced Repetition
                   </p>
                   <h2 className="mt-0.5 text-lg font-extrabold">
                     See the illustration. Recall or type the English sentence.
                   </h2>
                   <p className="mt-1 text-xs leading-relaxed text-indigo-100">
-                    Try Study Due right now with 3-step progressive hints, Type-to-Recall diff
-                    checking, and adaptive spaced-repetition scheduling—or sign in with Google to
-                    save your personal library.
+                    Try Study Due right now, test the AI Vector Studio in Add Card, or sign in
+                    with Google to save your own decks and batch-generate illustrations.
                   </p>
                 </div>
                 <button
@@ -949,6 +1029,42 @@ export default function App() {
               </div>
             )}
 
+            {/* Batch Missing Visuals Action Bar */}
+            {user && stats.missingVisual > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-violet-50 px-4 py-3.5 text-sm text-violet-950 ring-1 ring-violet-200">
+                <div className="flex items-center gap-2.5">
+                  <Wand2 className="h-5 w-5 shrink-0 text-violet-600" />
+                  <div>
+                    <p className="font-bold">
+                      {stats.missingVisual} card{stats.missingVisual === 1 ? '' : 's'} missing
+                      vector artwork
+                    </p>
+                    <p className="text-xs text-violet-800">
+                      Generate text-free illustrations and smart grammar tags in one click.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={Boolean(batchGenerating)}
+                  onClick={() => void handleBatchGenerateMissing()}
+                  className="inline-flex items-center gap-2 rounded-xl bg-violet-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-violet-700 disabled:opacity-60"
+                >
+                  {batchGenerating ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Generating {batchGenerating.done} / {batchGenerating.total}...
+                    </>
+                  ) : (
+                    <>
+                      <Wand2 className="h-3.5 w-3.5" />
+                      Generate Missing Visuals ({stats.missingVisual})
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
             {/* Leech coaching banner when viewing Leeches */}
             {smartFilter === 'leeches' && filteredCards.length > 0 && (
               <div className="flex items-start gap-3 rounded-2xl bg-amber-50 p-4 text-sm text-amber-900 ring-1 ring-amber-200">
@@ -956,9 +1072,8 @@ export default function App() {
                 <div>
                   <p className="font-bold">Memory Bottlenecks (Leeches)</p>
                   <p className="mt-0.5 text-xs leading-relaxed text-amber-800">
-                    These sentences were missed 3 or more times. Memory science shows swapping in a
-                    more exaggerated or personal visual illustration—or breaking down the idiom in
-                    the memory note—dramatically boosts recall.
+                    These sentences were missed 3 or more times. Open any card in the AI Vector
+                    Studio to regenerate a more vivid scene or refine its memory note.
                   </p>
                 </div>
               </div>
@@ -975,7 +1090,7 @@ export default function App() {
                 </h2>
                 <p className="mt-1.5 max-w-md text-sm text-slate-500">
                   Start with 6 illustrated English sentences across Daily Life, Travel, and Work, or
-                  import your own list right away.
+                  import your own list and auto-generate vector visuals.
                 </p>
                 <div className="mt-6 flex flex-wrap justify-center gap-3">
                   <button
@@ -1044,7 +1159,7 @@ export default function App() {
                         <SvgStage
                           svg={card.vectorSvg}
                           className="aspect-[10/7] w-full rounded-xl"
-                          emptyLabel="Click Edit to add SVG visual"
+                          emptyLabel="Click Edit to generate SVG visual"
                         />
                         <div className="absolute right-5 top-5 flex flex-col items-end gap-1">
                           <span
@@ -1177,6 +1292,9 @@ export default function App() {
           decks={activeDecks}
           defaultDeckId={selectedDeckId || activeDecks[0]?.id || ''}
           initialCard={editingCard}
+          serverGeminiConfigured={serverGeminiConfigured}
+          sessionGeminiKey={sessionGeminiKey}
+          onChangeSessionGeminiKey={setSessionGeminiKey}
           onClose={() => {
             setShowCardModal(false);
             setEditingCard(null);
