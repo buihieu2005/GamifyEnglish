@@ -8,20 +8,33 @@ import {
   RotateCw,
   Trash2,
   Check,
+  Wand2,
+  Loader2,
+  KeyRound,
+  Plus,
 } from 'lucide-react';
 import type { Deck, Flashcard, VectorSource } from '../types';
 import { sanitizeSvg } from '../lib/svg';
 import { normalizeTags } from '../lib/csv';
 import { speakEnglish } from '../lib/speech';
+import {
+  generateAiVector,
+  VECTOR_STYLE_OPTIONS,
+  type GeneratedVectorResponse,
+  type VectorStyleId,
+} from '../lib/aiVector';
 import { VECTOR_PRESETS } from '../data/starterVectors';
 import { SvgStage } from './SvgStage';
 
-type VectorTab = 'upload' | 'paste' | 'gallery';
+type VectorTab = 'ai' | 'upload' | 'paste' | 'gallery';
 
 interface CardEditorModalProps {
   decks: Deck[];
   defaultDeckId: string;
   initialCard?: Flashcard | null;
+  serverGeminiConfigured: boolean;
+  sessionGeminiKey: string;
+  onChangeSessionGeminiKey: (key: string) => void;
   onClose: () => void;
   onSave: (payload: {
     deckId: string;
@@ -30,6 +43,7 @@ interface CardEditorModalProps {
     tags: string[];
     vectorSvg: string;
     vectorSource: VectorSource;
+    visualPrompt: string;
   }) => Promise<void>;
 }
 
@@ -37,6 +51,9 @@ export function CardEditorModal({
   decks,
   defaultDeckId,
   initialCard,
+  serverGeminiConfigured,
+  sessionGeminiKey,
+  onChangeSessionGeminiKey,
   onClose,
   onSave,
 }: CardEditorModalProps) {
@@ -50,14 +67,68 @@ export function CardEditorModal({
   const [vectorSource, setVectorSource] = useState<VectorSource>(
     initialCard?.vectorSource || 'none'
   );
+  const [visualPrompt, setVisualPrompt] = useState(initialCard?.visualPrompt || '');
   const [rawPaste, setRawPaste] = useState(
     initialCard?.vectorSource === 'paste' ? initialCard.vectorSvg : ''
   );
-  const [activeTab, setActiveTab] = useState<VectorTab>('upload');
+  const [activeTab, setActiveTab] = useState<VectorTab>('ai');
+  const [selectedStyle, setSelectedStyle] = useState<VectorStyleId>('flat-editorial');
+  const [customTweak, setCustomTweak] = useState('');
+  const [variation, setVariation] = useState(0);
+  const [generating, setGenerating] = useState(false);
+  const [aiResult, setAiResult] = useState<GeneratedVectorResponse | null>(null);
+  const [showKeyInput, setShowKeyInput] = useState(false);
+  const [draftKey, setDraftKey] = useState(sessionGeminiKey);
+
   const [previewFlipped, setPreviewFlipped] = useState(false);
   const [svgError, setSvgError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const handleGenerateAiVector = async () => {
+    const trimmed = sentence.trim();
+    if (!trimmed) {
+      setSvgError('Enter an English sentence above first so the studio can illustrate it.');
+      return;
+    }
+
+    setGenerating(true);
+    setSvgError(null);
+    try {
+      const result = await generateAiVector({
+        sentence: trimmed,
+        style: selectedStyle,
+        customTweak: customTweak.trim(),
+        existingNote: note.trim(),
+        variation,
+        sessionGeminiKey,
+      });
+
+      const sanitized = sanitizeSvg(result.svg);
+      if (sanitized.error || !sanitized.svg) {
+        setSvgError(sanitized.error || 'Generated SVG could not be sanitized.');
+        return;
+      }
+
+      setVectorSvg(sanitized.svg);
+      setVectorSource('ai');
+      setVisualPrompt(result.visualPrompt.slice(0, 500));
+      setAiResult(result);
+      setVariation((v) => v + 1);
+      setPreviewFlipped(false);
+    } catch (err) {
+      setSvgError(err instanceof Error ? err.message : 'Unable to generate vector.');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleApplySuggestedTag = (tag: string) => {
+    const current = normalizeTags(tagsText);
+    if (!current.includes(tag)) {
+      setTagsText([...current, tag].slice(0, 10).join(', '));
+    }
+  };
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -104,6 +175,8 @@ export function CardEditorModal({
     setVectorSvg('');
     setRawPaste('');
     setVectorSource('none');
+    setVisualPrompt('');
+    setAiResult(null);
     setSvgError(null);
   };
 
@@ -129,12 +202,13 @@ export function CardEditorModal({
     setFormError(null);
     try {
       await onSave({
-        deckId: deckId || decks[0]?.id || 'default',
+        deckId: deckId || decks[0]?.id || '',
         sentence: trimmedSentence.slice(0, 300),
         note: note.trim().slice(0, 400),
         tags: normalizeTags(tagsText),
         vectorSvg: finalSvgResult.svg,
         vectorSource: finalSvgResult.svg ? vectorSource : 'none',
+        visualPrompt: visualPrompt.trim().slice(0, 500),
       });
       onClose();
     } catch (err) {
@@ -145,6 +219,7 @@ export function CardEditorModal({
   };
 
   const parsedTags = normalizeTags(tagsText);
+  const usingGemini = serverGeminiConfigured || Boolean(sessionGeminiKey.trim());
 
   return (
     <div
@@ -160,7 +235,7 @@ export function CardEditorModal({
               {initialCard ? 'Edit Visual Flashcard' : 'Create Visual Flashcard'}
             </h2>
             <p className="text-xs text-slate-500">
-              Front shows only the vector visual; back reveals the English sentence and audio.
+              Front shows only the text-free vector scene; back reveals the English sentence and audio.
             </p>
           </div>
           <button
@@ -174,7 +249,7 @@ export function CardEditorModal({
         </div>
 
         <form onSubmit={handleSubmit} className="grid flex-1 gap-6 overflow-y-auto p-6 lg:grid-cols-12">
-          {/* Left Column: Sentence, Deck, Tags & Vector Controls */}
+          {/* Left Column: Sentence, Deck, Tags & Vector Studio */}
           <div className="space-y-5 lg:col-span-7">
             <div>
               <div className="mb-1.5 flex items-center justify-between">
@@ -266,49 +341,225 @@ export function CardEditorModal({
               />
             </div>
 
-            {/* Vector Visual Selector */}
+            {/* Vector Visual Studio */}
             <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-semibold text-slate-800">Front Side Vector Artwork</span>
-                <div className="inline-flex rounded-xl bg-white p-1 shadow-sm ring-1 ring-slate-200">
+                <span className="text-sm font-semibold text-slate-800">
+                  Front Side Vector Artwork
+                </span>
+                <div className="inline-flex flex-wrap rounded-xl bg-white p-1 shadow-sm ring-1 ring-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('ai')}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                      activeTab === 'ai'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Wand2 className="h-3.5 w-3.5" />
+                    AI Studio
+                  </button>
                   <button
                     type="button"
                     onClick={() => setActiveTab('upload')}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
                       activeTab === 'upload'
                         ? 'bg-indigo-600 text-white'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
                     <Upload className="h-3.5 w-3.5" />
-                    Upload SVG
+                    Upload
                   </button>
                   <button
                     type="button"
                     onClick={() => setActiveTab('paste')}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
                       activeTab === 'paste'
                         ? 'bg-indigo-600 text-white'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
                     <Code2 className="h-3.5 w-3.5" />
-                    Paste SVG
+                    Paste
                   </button>
                   <button
                     type="button"
                     onClick={() => setActiveTab('gallery')}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
                       activeTab === 'gallery'
                         ? 'bg-indigo-600 text-white'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
                     <Sparkles className="h-3.5 w-3.5" />
-                    Vector Library
+                    Library
                   </button>
                 </div>
               </div>
+
+              {activeTab === 'ai' && (
+                <div className="space-y-3">
+                  {/* Style Picker */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {VECTOR_STYLE_OPTIONS.map((style) => (
+                      <button
+                        key={style.id}
+                        type="button"
+                        onClick={() => setSelectedStyle(style.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                          selectedStyle === style.id
+                            ? 'bg-slate-900 text-white shadow-sm'
+                            : 'bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{ backgroundColor: style.swatch }}
+                        />
+                        {style.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Custom Scene Tweak */}
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="text"
+                      value={customTweak}
+                      onChange={(e) => setCustomTweak(e.target.value)}
+                      maxLength={200}
+                      placeholder="Optional scene tweak (e.g. add a giant clock or rainy window)"
+                      className="min-w-[200px] flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={generating}
+                      onClick={() => void handleGenerateAiVector()}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-60"
+                    >
+                      {generating ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Generating...
+                        </>
+                      ) : (
+                        <>
+                          <Wand2 className="h-3.5 w-3.5" />
+                          {vectorSvg ? 'Regenerate' : 'Generate Vector'}
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* AI Engine Status & Optional Session Key */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                    <span>
+                      Engine:{' '}
+                      <strong className="text-slate-700">
+                        {usingGemini ? 'Gemini AI Illustration' : 'Instant Scene Synthesizer'}
+                      </strong>
+                    </span>
+                    {!serverGeminiConfigured && (
+                      <button
+                        type="button"
+                        onClick={() => setShowKeyInput((v) => !v)}
+                        className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700"
+                      >
+                        <KeyRound className="h-3 w-3" />
+                        {sessionGeminiKey ? 'Update Gemini Key' : 'Connect Gemini Key (Optional)'}
+                      </button>
+                    )}
+                  </div>
+
+                  {showKeyInput && !serverGeminiConfigured && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl bg-white p-2.5 ring-1 ring-indigo-200">
+                      <input
+                        type="password"
+                        value={draftKey}
+                        onChange={(e) => setDraftKey(e.target.value)}
+                        placeholder="Paste Gemini API key (kept in memory for this session only)"
+                        className="min-w-[180px] flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onChangeSessionGeminiKey(draftKey.trim());
+                          setShowKeyInput(false);
+                        }}
+                        className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                      >
+                        Use Key
+                      </button>
+                      {sessionGeminiKey && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDraftKey('');
+                            onChangeSessionGeminiKey('');
+                            setShowKeyInput(false);
+                          }}
+                          className="rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-500 hover:bg-slate-100"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* AI Suggestions (Tags + Note) */}
+                  {aiResult && (
+                    <div className="space-y-2 rounded-xl bg-white p-3 ring-1 ring-indigo-100">
+                      <p className="text-[11px] leading-relaxed text-slate-500">
+                        <strong className="text-slate-700">Scene prompt:</strong>{' '}
+                        {aiResult.visualPrompt}
+                      </p>
+                      {aiResult.suggestedTags.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-semibold text-slate-500">
+                            Suggested tags:
+                          </span>
+                          {aiResult.suggestedTags.map((tag) => {
+                            const added = parsedTags.includes(tag);
+                            return (
+                              <button
+                                key={tag}
+                                type="button"
+                                onClick={() => handleApplySuggestedTag(tag)}
+                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold transition ${
+                                  added
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                                }`}
+                              >
+                                {added ? (
+                                  <Check className="h-2.5 w-2.5" />
+                                ) : (
+                                  <Plus className="h-2.5 w-2.5" />
+                                )}
+                                #{tag}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {aiResult.suggestedNote && aiResult.suggestedNote !== note.trim() && (
+                        <div className="flex items-start justify-between gap-2 rounded-lg bg-slate-50 p-2 text-[11px] text-slate-600">
+                          <span>{aiResult.suggestedNote}</span>
+                          <button
+                            type="button"
+                            onClick={() => setNote(aiResult.suggestedNote)}
+                            className="shrink-0 rounded-md bg-indigo-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-indigo-700"
+                          >
+                            Apply Note
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {activeTab === 'upload' && (
                 <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 bg-white px-4 py-6 text-center transition hover:border-indigo-400 hover:bg-indigo-50/30">
@@ -412,7 +663,7 @@ export function CardEditorModal({
                     <SvgStage
                       svg={vectorSvg}
                       className="aspect-[10/7] w-full rounded-xl"
-                      emptyLabel="Upload or pick an SVG vector"
+                      emptyLabel="Click Generate Vector or upload SVG"
                     />
                     <p className="text-center text-xs font-medium text-slate-400">
                       Learner sees only the illustration — tap to flip

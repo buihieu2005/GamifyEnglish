@@ -273,6 +273,7 @@ export function buildPreviewShowcase(): { decks: Deck[]; cards: Flashcard[] } {
     tags: c.tags,
     vectorSvg: getPresetSvg(c.presetId),
     vectorSource: 'gallery',
+    visualPrompt: '',
     reviewCount: 0,
     mastered: false,
     fsrs: createInitialFsrsState(),

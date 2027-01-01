@@ -34,6 +34,7 @@ export interface Flashcard {
   tags: string[];
   vectorSvg: string;
   vectorSource: VectorSource;
+  visualPrompt: string;
   reviewCount: number;
   mastered: boolean;
   fsrs: FsrsMemoryState;
