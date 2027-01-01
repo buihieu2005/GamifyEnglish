@@ -1,0 +1,1009 @@
+import { useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  increment,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+  writeBatch,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import {
+  BookOpen,
+  Plus,
+  Upload,
+  Search,
+  Volume2,
+  Pencil,
+  Trash2,
+  Sparkles,
+  FolderPlus,
+  Layers,
+  CheckCircle2,
+  ImageOff,
+  LogOut,
+  ExternalLink,
+  AlertCircle,
+  Play,
+  Tag,
+} from 'lucide-react';
+import type { BulkDraftRow, Deck, Flashcard, SmartFilter, VectorSource } from './types';
+import {
+  auth,
+  db,
+  getStandaloneBrowserUrl,
+  handleFirestoreError,
+  OperationType,
+  signInWithGoogle,
+  signOutUser,
+} from './lib/firebase';
+import { normalizeTags } from './lib/csv';
+import { speakEnglish } from './lib/speech';
+import {
+  buildPreviewShowcase,
+  getPresetSvg,
+  STARTER_SEED_CARDS,
+  STARTER_SEED_DECKS,
+} from './data/starterVectors';
+import { SvgStage } from './components/SvgStage';
+import { DeckModal } from './components/DeckModal';
+import { CardEditorModal } from './components/CardEditorModal';
+import { BulkImportModal } from './components/BulkImportModal';
+import { StudyMode } from './components/StudyMode';
+
+export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
+  const [decks, setDecks] = useState<Deck[]>([]);
+  const [cards, setCards] = useState<Flashcard[]>([]);
+  const [dataLoading, setDataLoading] = useState(false);
+
+  const [selectedDeckId, setSelectedDeckId] = useState<string | null>(null);
+  const [smartFilter, setSmartFilter] = useState<SmartFilter>('all');
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const [isStudying, setIsStudying] = useState(false);
+  const [showDeckModal, setShowDeckModal] = useState(false);
+  const [editingDeck, setEditingDeck] = useState<Deck | null>(null);
+  const [showCardModal, setShowCardModal] = useState(false);
+  const [editingCard, setEditingCard] = useState<Flashcard | null>(null);
+  const [showBulkModal, setShowBulkModal] = useState(false);
+
+  const [seedingStarter, setSeedingStarter] = useState(false);
+  const [banner, setBanner] = useState<{
+    type: 'info' | 'error';
+    message: string;
+    showStandaloneLink?: boolean;
+  } | null>(null);
+
+  const previewShowcase = useMemo(() => buildPreviewShowcase(), []);
+
+  useEffect(() => {
+    let unsubDecks: Unsubscribe | null = null;
+    let unsubCards: Unsubscribe | null = null;
+
+    const unsubAuth = onAuthStateChanged(auth, (currentUser) => {
+      unsubDecks?.();
+      unsubCards?.();
+      unsubDecks = null;
+      unsubCards = null;
+
+      setUser(currentUser);
+      setAuthReady(true);
+
+      if (!currentUser) {
+        setDecks([]);
+        setCards([]);
+        setDataLoading(false);
+        return;
+      }
+
+      setDataLoading(true);
+      const decksQuery = query(
+        collection(db, 'decks'),
+        where('ownerId', '==', currentUser.uid)
+      );
+      const cardsQuery = query(
+        collection(db, 'cards'),
+        where('ownerId', '==', currentUser.uid)
+      );
+
+      unsubDecks = onSnapshot(
+        decksQuery,
+        (snap) => {
+          const loaded: Deck[] = snap.docs
+            .map((d) => {
+              const data = d.data();
+              return {
+                id: d.id,
+                ownerId: String(data.ownerId || ''),
+                name: String(data.name || ''),
+                description: String(data.description || ''),
+                color: String(data.color || '#4F46E5'),
+                createdAt: data.createdAt?.toDate?.() || null,
+                updatedAt: data.updatedAt?.toDate?.() || null,
+              };
+            })
+            .sort((a, b) => a.name.localeCompare(b.name));
+          setDecks(loaded);
+          setDataLoading(false);
+        },
+        (err) => {
+          setDataLoading(false);
+          setBanner({ type: 'error', message: 'Could not sync decks. Please check your connection.' });
+          handleFirestoreError(err, OperationType.LIST, 'decks');
+        }
+      );
+
+      unsubCards = onSnapshot(
+        cardsQuery,
+        (snap) => {
+          const loaded: Flashcard[] = snap.docs
+            .map((d) => {
+              const data = d.data();
+              return {
+                id: d.id,
+                ownerId: String(data.ownerId || ''),
+                deckId: String(data.deckId || ''),
+                sentence: String(data.sentence || ''),
+                note: String(data.note || ''),
+                tags: Array.isArray(data.tags) ? data.tags.map(String) : [],
+                vectorSvg: String(data.vectorSvg || ''),
+                vectorSource: (data.vectorSource || 'none') as VectorSource,
+                reviewCount: Number(data.reviewCount || 0),
+                mastered: Boolean(data.mastered),
+                createdAt: data.createdAt?.toDate?.() || null,
+                updatedAt: data.updatedAt?.toDate?.() || null,
+              };
+            })
+            .sort(
+              (a, b) => (b.createdAt?.getTime() || 0) - (a.createdAt?.getTime() || 0)
+            );
+          setCards(loaded);
+        },
+        (err) => {
+          setBanner({ type: 'error', message: 'Could not sync flashcards.' });
+          handleFirestoreError(err, OperationType.LIST, 'cards');
+        }
+      );
+    });
+
+    return () => {
+      unsubDecks?.();
+      unsubCards?.();
+      unsubAuth();
+    };
+  }, []);
+
+  const isPreviewMode = authReady && !user;
+  const activeDecks = isPreviewMode ? previewShowcase.decks : decks;
+  const activeCards = isPreviewMode ? previewShowcase.cards : cards;
+
+  const ensureAuthenticatedUser = async (): Promise<User | null> => {
+    if (auth.currentUser) return auth.currentUser;
+    const outcome = await signInWithGoogle();
+    if (outcome.user) {
+      setBanner(null);
+      return outcome.user;
+    }
+    if (outcome.errorMessage) {
+      setBanner({
+        type: 'error',
+        message: outcome.errorMessage,
+        showStandaloneLink: outcome.needsStandaloneBrowser,
+      });
+    }
+    return null;
+  };
+
+  const ensureAtLeastOneDeck = async (uid: string): Promise<string> => {
+    if (decks.length > 0) return decks[0].id;
+    try {
+      const ref = await addDoc(collection(db, 'decks'), {
+        ownerId: uid,
+        name: 'My English Sentences',
+        description: 'Personal visual flashcard deck',
+        color: '#4F46E5',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return ref.id;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'decks');
+    }
+  };
+
+  const handleLoadStarterPack = async () => {
+    const activeUser = await ensureAuthenticatedUser();
+    if (!activeUser) return;
+
+    setSeedingStarter(true);
+    setBanner(null);
+    try {
+      const batch = writeBatch(db);
+      const keyToDeckId = new Map<string, string>();
+
+      for (const seedDeck of STARTER_SEED_DECKS) {
+        const deckRef = doc(collection(db, 'decks'));
+        keyToDeckId.set(seedDeck.key, deckRef.id);
+        batch.set(deckRef, {
+          ownerId: activeUser.uid,
+          name: seedDeck.name,
+          description: seedDeck.description,
+          color: seedDeck.color,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      for (const seedCard of STARTER_SEED_CARDS) {
+        const cardRef = doc(collection(db, 'cards'));
+        batch.set(cardRef, {
+          ownerId: activeUser.uid,
+          deckId: keyToDeckId.get(seedCard.deckKey) || '',
+          sentence: seedCard.sentence,
+          note: seedCard.note,
+          tags: seedCard.tags,
+          vectorSvg: getPresetSvg(seedCard.presetId),
+          vectorSource: 'gallery',
+          reviewCount: 0,
+          mastered: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      setSelectedDeckId(null);
+      setBanner({
+        type: 'info',
+        message: 'Added 3 starter decks and 6 illustrated English flashcards to your library!',
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'decks/cards');
+    } finally {
+      setSeedingStarter(false);
+    }
+  };
+
+  const handleSaveDeck = async (payload: {
+    name: string;
+    description: string;
+    color: string;
+  }) => {
+    const activeUser = await ensureAuthenticatedUser();
+    if (!activeUser) throw new Error('Sign in with Google to save decks.');
+
+    try {
+      if (editingDeck && !editingDeck.id.startsWith('preview-')) {
+        await updateDoc(doc(db, 'decks', editingDeck.id), {
+          name: payload.name,
+          description: payload.description,
+          color: payload.color,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const created = await addDoc(collection(db, 'decks'), {
+          ownerId: activeUser.uid,
+          name: payload.name,
+          description: payload.description,
+          color: payload.color,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        setSelectedDeckId(created.id);
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'decks');
+    }
+  };
+
+  const handleDeleteDeck = async (deck: Deck) => {
+    if (deck.id.startsWith('preview-')) return;
+    const activeUser = await ensureAuthenticatedUser();
+    if (!activeUser) return;
+
+    const deckCards = cards.filter((c) => c.deckId === deck.id);
+    const confirmed = window.confirm(
+      `Delete deck "${deck.name}" and its ${deckCards.length} card${deckCards.length === 1 ? '' : 's'}?`
+    );
+    if (!confirmed) return;
+
+    try {
+      const batch = writeBatch(db);
+      deckCards.forEach((c) => batch.delete(doc(db, 'cards', c.id)));
+      batch.delete(doc(db, 'decks', deck.id));
+      await batch.commit();
+      if (selectedDeckId === deck.id) setSelectedDeckId(null);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `decks/${deck.id}`);
+    }
+  };
+
+  const handleSaveCard = async (payload: {
+    deckId: string;
+    sentence: string;
+    note: string;
+    tags: string[];
+    vectorSvg: string;
+    vectorSource: VectorSource;
+  }) => {
+    const activeUser = await ensureAuthenticatedUser();
+    if (!activeUser) throw new Error('Sign in with Google to save flashcards.');
+
+    const resolvedDeckId =
+      payload.deckId && !payload.deckId.startsWith('preview-')
+        ? payload.deckId
+        : await ensureAtLeastOneDeck(activeUser.uid);
+
+    try {
+      if (editingCard && !editingCard.id.startsWith('preview-')) {
+        await updateDoc(doc(db, 'cards', editingCard.id), {
+          deckId: resolvedDeckId,
+          sentence: payload.sentence,
+          note: payload.note,
+          tags: payload.tags,
+          vectorSvg: payload.vectorSvg,
+          vectorSource: payload.vectorSource,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await addDoc(collection(db, 'cards'), {
+          ownerId: activeUser.uid,
+          deckId: resolvedDeckId,
+          sentence: payload.sentence,
+          note: payload.note,
+          tags: payload.tags,
+          vectorSvg: payload.vectorSvg,
+          vectorSource: payload.vectorSource,
+          reviewCount: 0,
+          mastered: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'cards');
+    }
+  };
+
+  const handleDeleteCard = async (card: Flashcard) => {
+    if (card.id.startsWith('preview-')) return;
+    const activeUser = await ensureAuthenticatedUser();
+    if (!activeUser) return;
+
+    try {
+      await deleteDoc(doc(db, 'cards', card.id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `cards/${card.id}`);
+    }
+  };
+
+  const handleBulkImport = async (payload: {
+    deckId: string;
+    defaultTags: string[];
+    rows: BulkDraftRow[];
+  }) => {
+    const activeUser = await ensureAuthenticatedUser();
+    if (!activeUser) throw new Error('Sign in with Google to import flashcards.');
+
+    const resolvedDeckId =
+      payload.deckId && !payload.deckId.startsWith('preview-')
+        ? payload.deckId
+        : await ensureAtLeastOneDeck(activeUser.uid);
+
+    try {
+      const batch = writeBatch(db);
+      for (const row of payload.rows) {
+        const ref = doc(collection(db, 'cards'));
+        const mergedTags = normalizeTags([...payload.defaultTags, ...row.tags]);
+        batch.set(ref, {
+          ownerId: activeUser.uid,
+          deckId: resolvedDeckId,
+          sentence: row.sentence.slice(0, 300),
+          note: row.note.slice(0, 400),
+          tags: mergedTags,
+          vectorSvg: '',
+          vectorSource: 'none',
+          reviewCount: 0,
+          mastered: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      setBanner({
+        type: 'info',
+        message: `Imported ${payload.rows.length} English sentence${payload.rows.length === 1 ? '' : 's'}!`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'cards');
+    }
+  };
+
+  const handleMarkReview = async (card: Flashcard, mastered: boolean) => {
+    if (!auth.currentUser || card.id.startsWith('preview-')) return;
+    try {
+      await updateDoc(doc(db, 'cards', card.id), {
+        reviewCount: increment(1),
+        mastered,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `cards/${card.id}`);
+    }
+  };
+
+  const deckMap = useMemo(
+    () => new Map(activeDecks.map((d) => [d.id, d])),
+    [activeDecks]
+  );
+
+  const allTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    activeCards.forEach((c) => {
+      c.tags.forEach((t) => counts.set(t, (counts.get(t) || 0) + 1));
+    });
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [activeCards]);
+
+  const filteredCards = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return activeCards.filter((card) => {
+      if (selectedDeckId && card.deckId !== selectedDeckId) return false;
+      if (smartFilter === 'practice' && card.mastered) return false;
+      if (smartFilter === 'mastered' && !card.mastered) return false;
+      if (smartFilter === 'missing-visual' && card.vectorSvg.trim().length > 0) return false;
+      if (selectedTag && !card.tags.includes(selectedTag)) return false;
+      if (q) {
+        const hay = `${card.sentence} ${card.note} ${card.tags.join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [activeCards, selectedDeckId, smartFilter, selectedTag, searchQuery]);
+
+  const stats = useMemo(() => {
+    const total = activeCards.length;
+    const mastered = activeCards.filter((c) => c.mastered).length;
+    const missingVisual = activeCards.filter((c) => !c.vectorSvg.trim()).length;
+    return { total, mastered, practice: total - mastered, missingVisual };
+  }, [activeCards]);
+
+  const openNewCardModal = () => {
+    setEditingCard(null);
+    setShowCardModal(true);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900">
+      {/* Top Navigation */}
+      <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-sm">
+              <BookOpen className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-extrabold tracking-tight text-slate-900">
+                GamifyEnglish
+              </h1>
+              <p className="text-xs font-medium text-slate-500">
+                Visual Sentence Flashcards
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {!isStudying && filteredCards.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setIsStudying(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                Study ({filteredCards.length})
+              </button>
+            )}
+
+            {!isStudying && (
+              <>
+                <button
+                  type="button"
+                  onClick={openNewCardModal}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-slate-800"
+                >
+                  <Plus className="h-4 w-4" />
+                  Add Card
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowBulkModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 shadow-sm ring-1 ring-slate-200 transition hover:bg-slate-50"
+                >
+                  <Upload className="h-4 w-4" />
+                  Bulk Import
+                </button>
+              </>
+            )}
+
+            {user ? (
+              <div className="ml-1 flex items-center gap-2 rounded-xl bg-slate-100 py-1 pl-2.5 pr-1.5">
+                <span className="max-w-[140px] truncate text-xs font-semibold text-slate-700">
+                  {user.displayName || user.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => signOutUser()}
+                  className="rounded-lg p-1.5 text-slate-500 transition hover:bg-white hover:text-slate-900"
+                  title="Sign out"
+                >
+                  <LogOut className="h-4 w-4" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => ensureAuthenticatedUser()}
+                className="inline-flex items-center gap-2 rounded-xl bg-white px-3.5 py-2 text-sm font-semibold text-slate-800 shadow-sm ring-1 ring-slate-200 transition hover:bg-slate-50"
+              >
+                Sign in with Google
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Alert / Status Banner */}
+      {banner && (
+        <div className="mx-auto max-w-7xl px-4 pt-4 sm:px-6">
+          <div
+            role="alert"
+            className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-sm font-medium ${
+              banner.type === 'error'
+                ? 'bg-rose-50 text-rose-800 ring-1 ring-rose-200'
+                : 'bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{banner.message}</span>
+            </div>
+            <div className="flex items-center gap-3">
+              {banner.showStandaloneLink && (
+                <a
+                  href={getStandaloneBrowserUrl()}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-700"
+                >
+                  Open in Browser to Sign In
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => setBanner(null)}
+                className="text-xs font-semibold underline opacity-75 hover:opacity-100"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isStudying ? (
+        <StudyMode
+          cards={filteredCards}
+          decks={activeDecks}
+          onExit={() => setIsStudying(false)}
+          onMarkReview={handleMarkReview}
+        />
+      ) : (
+        <div className="mx-auto grid max-w-7xl gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12">
+          {/* Sidebar: Smart Views, Decks & Tags */}
+          <aside className="space-y-6 lg:col-span-3">
+            {/* Smart Filters */}
+            <div className="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200/80">
+              <h2 className="mb-2.5 px-2 text-xs font-bold uppercase tracking-wider text-slate-400">
+                Library Views
+              </h2>
+              <nav className="space-y-1">
+                {[
+                  { id: 'all' as SmartFilter, label: 'All Flashcards', count: stats.total, icon: Layers },
+                  { id: 'practice' as SmartFilter, label: 'Ready to Practice', count: stats.practice, icon: Sparkles },
+                  { id: 'mastered' as SmartFilter, label: 'Recalled / Mastered', count: stats.mastered, icon: CheckCircle2 },
+                  { id: 'missing-visual' as SmartFilter, label: 'Missing Visuals', count: stats.missingVisual, icon: ImageOff },
+                ].map((item) => {
+                  const Icon = item.icon;
+                  const active = smartFilter === item.id && !selectedDeckId;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setSmartFilter(item.id);
+                        setSelectedDeckId(null);
+                      }}
+                      className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-sm font-semibold transition ${
+                        active
+                          ? 'bg-indigo-50 text-indigo-700'
+                          : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Icon className="h-4 w-4" />
+                        {item.label}
+                      </span>
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+                        {item.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+
+            {/* Decks */}
+            <div className="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200/80">
+              <div className="mb-2.5 flex items-center justify-between px-2">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                  Decks
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingDeck(null);
+                    setShowDeckModal(true);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-indigo-600 transition hover:bg-indigo-50"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  New
+                </button>
+              </div>
+
+              {activeDecks.length === 0 ? (
+                <p className="px-2 py-3 text-xs text-slate-400">
+                  Create a deck to organize sentences by topic or situation.
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {activeDecks.map((deck) => {
+                    const count = activeCards.filter((c) => c.deckId === deck.id).length;
+                    const active = selectedDeckId === deck.id;
+                    return (
+                      <div
+                        key={deck.id}
+                        className={`group flex items-center justify-between rounded-xl px-3 py-2 text-sm font-semibold transition ${
+                          active
+                            ? 'bg-indigo-50 text-indigo-700'
+                            : 'text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedDeckId(active ? null : deck.id);
+                            setSmartFilter('all');
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                        >
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: deck.color }}
+                          />
+                          <span className="truncate">{deck.name}</span>
+                        </button>
+                        <div className="flex items-center gap-1">
+                          {!isPreviewMode && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDeck(deck)}
+                              className="hidden rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 group-hover:inline-flex"
+                              title="Delete deck"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+                            {count}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Tags */}
+            {allTags.length > 0 && (
+              <div className="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200/80">
+                <div className="mb-2.5 flex items-center justify-between px-2">
+                  <h2 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-400">
+                    <Tag className="h-3.5 w-3.5" />
+                    Tags
+                  </h2>
+                  {selectedTag && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTag(null)}
+                      className="text-xs font-semibold text-indigo-600"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5 px-1">
+                  {allTags.map(([tag, count]) => (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={() => setSelectedTag(selectedTag === tag ? null : tag)}
+                      className={`rounded-full px-2.5 py-1 text-xs font-semibold transition ${
+                        selectedTag === tag
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-indigo-50 hover:text-indigo-700'
+                      }`}
+                    >
+                      #{tag} <span className="opacity-70">({count})</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </aside>
+
+          {/* Main Workspace */}
+          <main className="space-y-5 lg:col-span-9">
+            {/* Visitor Preview Notice */}
+            {isPreviewMode && (
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 p-5 text-white shadow-md">
+                <div className="max-w-xl">
+                  <p className="text-xs font-bold uppercase tracking-wider text-indigo-200">
+                    Interactive Starter Showcase
+                  </p>
+                  <h2 className="mt-0.5 text-lg font-extrabold">
+                    See the illustration. Recall the English sentence.
+                  </h2>
+                  <p className="mt-1 text-xs leading-relaxed text-indigo-100">
+                    Try studying these 6 visual cards right now, or sign in with Google to save the
+                    starter pack and import your own English sentences &amp; SVG vectors.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLoadStarterPack}
+                  disabled={seedingStarter}
+                  className="inline-flex items-center gap-2 rounded-xl bg-white px-4 py-2.5 text-sm font-bold text-indigo-700 shadow-sm transition hover:bg-indigo-50 disabled:opacity-70"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  {seedingStarter ? 'Saving Starter Pack...' : 'Save Starter Pack to My Account'}
+                </button>
+              </div>
+            )}
+
+            {/* Signed-in Empty Library Callout */}
+            {user && !dataLoading && activeCards.length === 0 && (
+              <div className="flex flex-col items-center justify-center rounded-3xl border-2 border-dashed border-slate-200 bg-white px-6 py-14 text-center">
+                <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
+                  <Sparkles className="h-7 w-7" />
+                </div>
+                <h2 className="text-xl font-extrabold text-slate-900">
+                  Your visual flashcard library is ready
+                </h2>
+                <p className="mt-1.5 max-w-md text-sm text-slate-500">
+                  Start with 6 illustrated English sentences across Daily Life, Travel, and Work, or
+                  import your own list right away.
+                </p>
+                <div className="mt-6 flex flex-wrap justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleLoadStarterPack}
+                    disabled={seedingStarter}
+                    className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700"
+                  >
+                    <Sparkles className="h-4 w-4" />
+                    {seedingStarter ? 'Loading Starter Pack...' : 'Load 6 Starter Cards'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowBulkModal(true)}
+                    className="inline-flex items-center gap-2 rounded-xl bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-sm ring-1 ring-slate-200 transition hover:bg-slate-50"
+                  >
+                    <Upload className="h-4 w-4" />
+                    Bulk Import Sentences
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Search & Active Filter Bar */}
+            {activeCards.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="relative flex-1 min-w-[220px]">
+                  <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search English sentences, notes, or tags..."
+                    className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-10 pr-4 text-sm text-slate-900 shadow-sm outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+                  />
+                </div>
+                <div className="text-xs font-semibold text-slate-500">
+                  Showing {filteredCards.length} of {activeCards.length} card
+                  {activeCards.length === 1 ? '' : 's'}
+                </div>
+              </div>
+            )}
+
+            {/* Flashcard Grid */}
+            {filteredCards.length > 0 ? (
+              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                {filteredCards.map((card) => {
+                  const deck = deckMap.get(card.deckId);
+                  return (
+                    <article
+                      key={card.id}
+                      className="group flex flex-col overflow-hidden rounded-2xl bg-white shadow-card ring-1 ring-slate-200/80 transition hover:-translate-y-0.5 hover:shadow-card-hover"
+                    >
+                      <div className="relative bg-slate-50/60 p-3">
+                        <SvgStage
+                          svg={card.vectorSvg}
+                          className="aspect-[10/7] w-full rounded-xl"
+                          emptyLabel="Click Edit to add SVG visual"
+                        />
+                        {card.mastered && (
+                          <span className="absolute right-5 top-5 inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-bold text-white shadow-sm">
+                            <CheckCircle2 className="h-3 w-3" />
+                            Recalled
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-1 flex-col justify-between p-4">
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            {deck && (
+                              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-500">
+                                <span
+                                  className="h-2 w-2 rounded-full"
+                                  style={{ backgroundColor: deck.color }}
+                                />
+                                {deck.name}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => speakEnglish(card.sentence)}
+                              className="rounded-lg p-1.5 text-slate-400 transition hover:bg-indigo-50 hover:text-indigo-600"
+                              title="Listen to pronunciation"
+                            >
+                              <Volume2 className="h-4 w-4" />
+                            </button>
+                          </div>
+
+                          <p className="text-sm font-bold leading-snug text-slate-900">
+                            {card.sentence}
+                          </p>
+
+                          {card.note && (
+                            <p className="line-clamp-2 text-xs leading-relaxed text-slate-500">
+                              {card.note}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="mt-4 flex items-center justify-between gap-2 border-t border-slate-100 pt-3">
+                          <div className="flex flex-wrap gap-1">
+                            {card.tags.slice(0, 3).map((tag) => (
+                              <span
+                                key={tag}
+                                className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600"
+                              >
+                                #{tag}
+                              </span>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCard(card);
+                                setShowCardModal(true);
+                              }}
+                              className="rounded-lg p-1.5 text-slate-400 transition hover:bg-indigo-50 hover:text-indigo-600"
+                              title={isPreviewMode ? 'Customize & save copy' : 'Edit card'}
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            {!isPreviewMode && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCard(card)}
+                                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
+                                title="Delete card"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              activeCards.length > 0 && (
+                <div className="rounded-2xl bg-white px-6 py-12 text-center shadow-sm ring-1 ring-slate-200/80">
+                  <p className="text-sm font-semibold text-slate-700">
+                    No flashcards match the current filter.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedDeckId(null);
+                      setSmartFilter('all');
+                      setSelectedTag(null);
+                      setSearchQuery('');
+                    }}
+                    className="mt-3 text-xs font-semibold text-indigo-600 hover:underline"
+                  >
+                    Reset all filters
+                  </button>
+                </div>
+              )
+            )}
+          </main>
+        </div>
+      )}
+
+      {/* Modals */}
+      {showDeckModal && (
+        <DeckModal
+          initialDeck={editingDeck}
+          onClose={() => {
+            setShowDeckModal(false);
+            setEditingDeck(null);
+          }}
+          onSave={handleSaveDeck}
+        />
+      )}
+
+      {showCardModal && (
+        <CardEditorModal
+          decks={activeDecks}
+          defaultDeckId={selectedDeckId || activeDecks[0]?.id || ''}
+          initialCard={editingCard}
+          onClose={() => {
+            setShowCardModal(false);
+            setEditingCard(null);
+          }}
+          onSave={handleSaveCard}
+        />
+      )}
+
+      {showBulkModal && (
+        <BulkImportModal
+          decks={activeDecks}
+          defaultDeckId={selectedDeckId || activeDecks[0]?.id || ''}
+          onClose={() => setShowBulkModal(false)}
+          onImport={handleBulkImport}
+        />
+      )}
+    </div>
+  );
+}
