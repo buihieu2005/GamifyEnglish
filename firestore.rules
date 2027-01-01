@@ -19,6 +19,7 @@ rules_version = '2';
 //   - vectorSource: string (required, enum: 'upload' | 'paste' | 'gallery' | 'ai' | 'none')
 //   - reviewCount: int (required, 0 on create, monotonic +0 or +1 on update)
 //   - mastered: bool (required, false on create)
+//   - fsrs: map (required, exact 9 keys: due, stability, difficulty, scheduledDays, learningSteps, reps, lapses, state, lastReview)
 //   - createdAt: timestamp (required, immutable, == request.time on create)
 //   - updatedAt: timestamp (required, == request.time on create/update)
 //
@@ -30,8 +31,8 @@ rules_version = '2';
 //
 // Collection /cards/{cardId}:
 //   - get, list, delete: owner only (resource.data.ownerId == request.auth.uid)
-//   - create: authenticated user creating own card in an owned deck with valid schema and initial review state
-//   - update: owner only; mutable fields: deckId (owned), sentence, note, tags, vectorSvg, vectorSource, reviewCount (+0/+1), mastered, updatedAt
+//   - create: authenticated user creating own card in an owned deck with valid schema and initial FSRS state
+//   - update: owner only; mutable fields: deckId (owned), sentence, note, tags, vectorSvg, vectorSource, reviewCount (+0/+1), mastered, fsrs (monotonic reps/lapses +0/+1), updatedAt
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -45,6 +46,10 @@ service cloud.firestore {
 
     function areImmutableFieldsUnchanged(fields) {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNumber(val) {
+      return val is int || val is float;
     }
 
     function isValidTagAt(tags, idx) {
@@ -100,6 +105,74 @@ service cloud.firestore {
         && ((source == 'none' && svg.size() == 0) || (source != 'none' && svg.size() > 0));
     }
 
+    function isValidFsrs(f) {
+      return f is map
+        && f.keys().hasAll([
+          'due',
+          'stability',
+          'difficulty',
+          'scheduledDays',
+          'learningSteps',
+          'reps',
+          'lapses',
+          'state',
+          'lastReview'
+        ])
+        && f.keys().hasOnly([
+          'due',
+          'stability',
+          'difficulty',
+          'scheduledDays',
+          'learningSteps',
+          'reps',
+          'lapses',
+          'state',
+          'lastReview'
+        ])
+        && f.due is timestamp
+        && isNumber(f.stability)
+        && f.stability >= 0
+        && f.stability <= 100000
+        && isNumber(f.difficulty)
+        && f.difficulty >= 0
+        && f.difficulty <= 15
+        && isNumber(f.scheduledDays)
+        && f.scheduledDays >= 0
+        && f.scheduledDays <= 36500
+        && f.learningSteps is int
+        && f.learningSteps >= 0
+        && f.learningSteps <= 100
+        && f.reps is int
+        && f.reps >= 0
+        && f.reps <= 100000
+        && f.lapses is int
+        && f.lapses >= 0
+        && f.lapses <= 100000
+        && f.state is int
+        && f.state >= 0
+        && f.state <= 3
+        && (f.lastReview == null || f.lastReview is timestamp);
+    }
+
+    function isInitialFsrs(f) {
+      return f.stability == 0
+        && f.difficulty == 0
+        && f.scheduledDays == 0
+        && f.learningSteps == 0
+        && f.reps == 0
+        && f.lapses == 0
+        && f.state == 0
+        && f.lastReview == null;
+    }
+
+    function prevFsrsReps() {
+      return resource.data.get('fsrs', {'reps': 0}).get('reps', 0);
+    }
+
+    function prevFsrsLapses() {
+      return resource.data.get('fsrs', {'lapses': 0}).get('lapses', 0);
+    }
+
     function isValidCard(data) {
       return data.keys().hasAll([
           'ownerId',
@@ -111,6 +184,7 @@ service cloud.firestore {
           'vectorSource',
           'reviewCount',
           'mastered',
+          'fsrs',
           'createdAt',
           'updatedAt'
         ])
@@ -124,6 +198,7 @@ service cloud.firestore {
           'vectorSource',
           'reviewCount',
           'mastered',
+          'fsrs',
           'createdAt',
           'updatedAt'
         ])
@@ -143,6 +218,7 @@ service cloud.firestore {
         && data.reviewCount is int
         && data.reviewCount >= 0
         && data.mastered is bool
+        && isValidFsrs(data.fsrs)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -169,6 +245,7 @@ service cloud.firestore {
         && isDeckOwnedAfter(request.resource.data.deckId)
         && request.resource.data.reviewCount == 0
         && request.resource.data.mastered == false
+        && isInitialFsrs(request.resource.data.fsrs)
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
       allow update: if isDocOwner()
@@ -177,6 +254,10 @@ service cloud.firestore {
         && isDeckOwnedAfter(request.resource.data.deckId)
         && request.resource.data.reviewCount >= resource.data.reviewCount
         && request.resource.data.reviewCount <= resource.data.reviewCount + 1
+        && request.resource.data.fsrs.reps >= prevFsrsReps()
+        && request.resource.data.fsrs.reps <= prevFsrsReps() + 1
+        && request.resource.data.fsrs.lapses >= prevFsrsLapses()
+        && request.resource.data.fsrs.lapses <= prevFsrsLapses() + 1
         && request.resource.data.updatedAt == request.time;
       allow delete: if isDocOwner();
     }

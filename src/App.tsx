@@ -32,8 +32,18 @@ import {
   AlertCircle,
   Play,
   Tag,
+  Clock,
+  Flame,
 } from 'lucide-react';
-import type { BulkDraftRow, Deck, Flashcard, SmartFilter, VectorSource } from './types';
+import type {
+  BulkDraftRow,
+  Deck,
+  Flashcard,
+  FsrsGrade,
+  FsrsMemoryState,
+  SmartFilter,
+  VectorSource,
+} from './types';
 import {
   auth,
   db,
@@ -45,6 +55,15 @@ import {
 } from './lib/firebase';
 import { normalizeTags } from './lib/csv';
 import { speakEnglish } from './lib/speech';
+import {
+  buildInterleavedQueue,
+  createInitialFsrsState,
+  formatDueBadge,
+  hydrateFsrsFromFirestore,
+  isCardDue,
+  isCardLeech,
+  serializeFsrsForFirestore,
+} from './lib/fsrs';
 import {
   buildPreviewShowcase,
   getPresetSvg,
@@ -70,7 +89,10 @@ export default function App() {
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
 
-  const [isStudying, setIsStudying] = useState(false);
+  const [studySession, setStudySession] = useState<{
+    cards: Flashcard[];
+    label: string;
+  } | null>(null);
   const [showDeckModal, setShowDeckModal] = useState(false);
   const [editingDeck, setEditingDeck] = useState<Deck | null>(null);
   const [showCardModal, setShowCardModal] = useState(false);
@@ -84,7 +106,10 @@ export default function App() {
     showStandaloneLink?: boolean;
   } | null>(null);
 
-  const previewShowcase = useMemo(() => buildPreviewShowcase(), []);
+  const [previewCards, setPreviewCards] = useState<Flashcard[]>(
+    () => buildPreviewShowcase().cards
+  );
+  const previewDecks = useMemo(() => buildPreviewShowcase().decks, []);
 
   useEffect(() => {
     let unsubDecks: Unsubscribe | null = null;
@@ -138,7 +163,10 @@ export default function App() {
         },
         (err) => {
           setDataLoading(false);
-          setBanner({ type: 'error', message: 'Could not sync decks. Please check your connection.' });
+          setBanner({
+            type: 'error',
+            message: 'Could not sync decks. Please check your connection.',
+          });
           handleFirestoreError(err, OperationType.LIST, 'decks');
         }
       );
@@ -149,6 +177,7 @@ export default function App() {
           const loaded: Flashcard[] = snap.docs
             .map((d) => {
               const data = d.data();
+              const createdAt: Date | null = data.createdAt?.toDate?.() || null;
               return {
                 id: d.id,
                 ownerId: String(data.ownerId || ''),
@@ -160,7 +189,8 @@ export default function App() {
                 vectorSource: (data.vectorSource || 'none') as VectorSource,
                 reviewCount: Number(data.reviewCount || 0),
                 mastered: Boolean(data.mastered),
-                createdAt: data.createdAt?.toDate?.() || null,
+                fsrs: hydrateFsrsFromFirestore(data.fsrs, createdAt),
+                createdAt,
                 updatedAt: data.updatedAt?.toDate?.() || null,
               };
             })
@@ -184,8 +214,8 @@ export default function App() {
   }, []);
 
   const isPreviewMode = authReady && !user;
-  const activeDecks = isPreviewMode ? previewShowcase.decks : decks;
-  const activeCards = isPreviewMode ? previewShowcase.cards : cards;
+  const activeDecks = isPreviewMode ? previewDecks : decks;
+  const activeCards = isPreviewMode ? previewCards : cards;
 
   const ensureAuthenticatedUser = async (): Promise<User | null> => {
     if (auth.currentUser) return auth.currentUser;
@@ -230,6 +260,7 @@ export default function App() {
     try {
       const batch = writeBatch(db);
       const keyToDeckId = new Map<string, string>();
+      const initialFsrs = serializeFsrsForFirestore(createInitialFsrsState());
 
       for (const seedDeck of STARTER_SEED_DECKS) {
         const deckRef = doc(collection(db, 'decks'));
@@ -256,6 +287,7 @@ export default function App() {
           vectorSource: 'gallery',
           reviewCount: 0,
           mastered: false,
+          fsrs: initialFsrs,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -265,7 +297,8 @@ export default function App() {
       setSelectedDeckId(null);
       setBanner({
         type: 'info',
-        message: 'Added 3 starter decks and 6 illustrated English flashcards to your library!',
+        message:
+          'Added 3 starter decks and 6 illustrated English flashcards to your library!',
       });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'decks/cards');
@@ -353,6 +386,7 @@ export default function App() {
           tags: payload.tags,
           vectorSvg: payload.vectorSvg,
           vectorSource: payload.vectorSource,
+          fsrs: serializeFsrsForFirestore(editingCard.fsrs),
           updatedAt: serverTimestamp(),
         });
       } else {
@@ -366,6 +400,7 @@ export default function App() {
           vectorSource: payload.vectorSource,
           reviewCount: 0,
           mastered: false,
+          fsrs: serializeFsrsForFirestore(createInitialFsrsState()),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -402,6 +437,8 @@ export default function App() {
 
     try {
       const batch = writeBatch(db);
+      const initialFsrs = serializeFsrsForFirestore(createInitialFsrsState());
+
       for (const row of payload.rows) {
         const ref = doc(collection(db, 'cards'));
         const mergedTags = normalizeTags([...payload.defaultTags, ...row.tags]);
@@ -415,6 +452,7 @@ export default function App() {
           vectorSource: 'none',
           reviewCount: 0,
           mastered: false,
+          fsrs: initialFsrs,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -429,12 +467,34 @@ export default function App() {
     }
   };
 
-  const handleMarkReview = async (card: Flashcard, mastered: boolean) => {
-    if (!auth.currentUser || card.id.startsWith('preview-')) return;
+  const handleGradeCard = async (
+    card: Flashcard,
+    _grade: FsrsGrade,
+    nextFsrs: FsrsMemoryState
+  ) => {
+    const graduated = nextFsrs.state === 2 && nextFsrs.scheduledDays >= 1;
+
+    if (!auth.currentUser || card.id.startsWith('preview-')) {
+      setPreviewCards((prev) =>
+        prev.map((c) =>
+          c.id === card.id
+            ? {
+                ...c,
+                fsrs: nextFsrs,
+                reviewCount: c.reviewCount + 1,
+                mastered: graduated,
+              }
+            : c
+        )
+      );
+      return;
+    }
+
     try {
       await updateDoc(doc(db, 'cards', card.id), {
         reviewCount: increment(1),
-        mastered,
+        mastered: graduated,
+        fsrs: serializeFsrsForFirestore(nextFsrs),
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
@@ -455,13 +515,25 @@ export default function App() {
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
   }, [activeCards]);
 
+  const dueCards = useMemo(() => {
+    const now = new Date();
+    return buildInterleavedQueue(
+      activeCards.filter((c) => isCardDue(c, now)),
+      now
+    );
+  }, [activeCards]);
+
   const filteredCards = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const now = new Date();
     return activeCards.filter((card) => {
       if (selectedDeckId && card.deckId !== selectedDeckId) return false;
+      if (smartFilter === 'due' && !isCardDue(card, now)) return false;
       if (smartFilter === 'practice' && card.mastered) return false;
       if (smartFilter === 'mastered' && !card.mastered) return false;
-      if (smartFilter === 'missing-visual' && card.vectorSvg.trim().length > 0) return false;
+      if (smartFilter === 'leeches' && !isCardLeech(card)) return false;
+      if (smartFilter === 'missing-visual' && card.vectorSvg.trim().length > 0)
+        return false;
       if (selectedTag && !card.tags.includes(selectedTag)) return false;
       if (q) {
         const hay = `${card.sentence} ${card.note} ${card.tags.join(' ')}`.toLowerCase();
@@ -472,15 +544,35 @@ export default function App() {
   }, [activeCards, selectedDeckId, smartFilter, selectedTag, searchQuery]);
 
   const stats = useMemo(() => {
+    const now = new Date();
     const total = activeCards.length;
+    const due = activeCards.filter((c) => isCardDue(c, now)).length;
     const mastered = activeCards.filter((c) => c.mastered).length;
+    const leeches = activeCards.filter((c) => isCardLeech(c)).length;
     const missingVisual = activeCards.filter((c) => !c.vectorSvg.trim()).length;
-    return { total, mastered, practice: total - mastered, missingVisual };
+    return { total, due, mastered, practice: total - mastered, leeches, missingVisual };
   }, [activeCards]);
 
   const openNewCardModal = () => {
     setEditingCard(null);
     setShowCardModal(true);
+  };
+
+  const startDueStudy = () => {
+    if (dueCards.length === 0) return;
+    setStudySession({
+      cards: dueCards,
+      label: 'Due Today · Interleaved Queue',
+    });
+  };
+
+  const startFilteredStudy = () => {
+    if (filteredCards.length === 0) return;
+    const activeDeckName = selectedDeckId ? deckMap.get(selectedDeckId)?.name : null;
+    setStudySession({
+      cards: buildInterleavedQueue(filteredCards, new Date()),
+      label: activeDeckName ? `Deck: ${activeDeckName}` : 'Filtered Study Queue',
+    });
   };
 
   return (
@@ -503,18 +595,31 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {!isStudying && filteredCards.length > 0 && (
+            {!studySession && dueCards.length > 0 && (
               <button
                 type="button"
-                onClick={() => setIsStudying(true)}
+                onClick={startDueStudy}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700"
               >
                 <Play className="h-4 w-4 fill-current" />
-                Study ({filteredCards.length})
+                Study Due ({dueCards.length})
               </button>
             )}
 
-            {!isStudying && (
+            {!studySession &&
+              filteredCards.length > 0 &&
+              (selectedDeckId || selectedTag || smartFilter !== 'all' || dueCards.length === 0) && (
+                <button
+                  type="button"
+                  onClick={startFilteredStudy}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-50 px-3.5 py-2 text-sm font-semibold text-indigo-700 ring-1 ring-indigo-200 transition hover:bg-indigo-100"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  Practice View ({filteredCards.length})
+                </button>
+              )}
+
+            {!studySession && (
               <>
                 <button
                   type="button"
@@ -601,12 +706,18 @@ export default function App() {
         </div>
       )}
 
-      {isStudying ? (
+      {studySession ? (
         <StudyMode
-          cards={filteredCards}
+          cards={studySession.cards}
           decks={activeDecks}
-          onExit={() => setIsStudying(false)}
-          onMarkReview={handleMarkReview}
+          sessionLabel={studySession.label}
+          onExit={() => setStudySession(null)}
+          onGradeCard={handleGradeCard}
+          onEditCard={(card) => {
+            setStudySession(null);
+            setEditingCard(card);
+            setShowCardModal(true);
+          }}
         />
       ) : (
         <div className="mx-auto grid max-w-7xl gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12">
@@ -615,14 +726,52 @@ export default function App() {
             {/* Smart Filters */}
             <div className="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200/80">
               <h2 className="mb-2.5 px-2 text-xs font-bold uppercase tracking-wider text-slate-400">
-                Library Views
+                Study Queues
               </h2>
               <nav className="space-y-1">
                 {[
-                  { id: 'all' as SmartFilter, label: 'All Flashcards', count: stats.total, icon: Layers },
-                  { id: 'practice' as SmartFilter, label: 'Ready to Practice', count: stats.practice, icon: Sparkles },
-                  { id: 'mastered' as SmartFilter, label: 'Recalled / Mastered', count: stats.mastered, icon: CheckCircle2 },
-                  { id: 'missing-visual' as SmartFilter, label: 'Missing Visuals', count: stats.missingVisual, icon: ImageOff },
+                  {
+                    id: 'due' as SmartFilter,
+                    label: 'Due Today',
+                    count: stats.due,
+                    icon: Clock,
+                    accent: stats.due > 0 ? 'bg-indigo-100 text-indigo-700' : '',
+                  },
+                  {
+                    id: 'all' as SmartFilter,
+                    label: 'All Flashcards',
+                    count: stats.total,
+                    icon: Layers,
+                    accent: '',
+                  },
+                  {
+                    id: 'practice' as SmartFilter,
+                    label: 'Learning',
+                    count: stats.practice,
+                    icon: Sparkles,
+                    accent: '',
+                  },
+                  {
+                    id: 'mastered' as SmartFilter,
+                    label: 'Long-Term Review',
+                    count: stats.mastered,
+                    icon: CheckCircle2,
+                    accent: '',
+                  },
+                  {
+                    id: 'leeches' as SmartFilter,
+                    label: 'Leeches (3+ lapses)',
+                    count: stats.leeches,
+                    icon: Flame,
+                    accent: stats.leeches > 0 ? 'bg-amber-100 text-amber-800' : '',
+                  },
+                  {
+                    id: 'missing-visual' as SmartFilter,
+                    label: 'Missing Visuals',
+                    count: stats.missingVisual,
+                    icon: ImageOff,
+                    accent: '',
+                  },
                 ].map((item) => {
                   const Icon = item.icon;
                   const active = smartFilter === item.id && !selectedDeckId;
@@ -644,7 +793,11 @@ export default function App() {
                         <Icon className="h-4 w-4" />
                         {item.label}
                       </span>
-                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-xs ${
+                          item.accent || 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
                         {item.count}
                       </span>
                     </button>
@@ -771,14 +924,15 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 p-5 text-white shadow-md">
                 <div className="max-w-xl">
                   <p className="text-xs font-bold uppercase tracking-wider text-indigo-200">
-                    Interactive Starter Showcase
+                    Interactive Spaced-Repetition Showcase
                   </p>
                   <h2 className="mt-0.5 text-lg font-extrabold">
-                    See the illustration. Recall the English sentence.
+                    See the illustration. Recall or type the English sentence.
                   </h2>
                   <p className="mt-1 text-xs leading-relaxed text-indigo-100">
-                    Try studying these 6 visual cards right now, or sign in with Google to save the
-                    starter pack and import your own English sentences &amp; SVG vectors.
+                    Try Study Due right now with 3-step progressive hints, Type-to-Recall diff
+                    checking, and adaptive spaced-repetition scheduling—or sign in with Google to
+                    save your personal library.
                   </p>
                 </div>
                 <button
@@ -788,8 +942,25 @@ export default function App() {
                   className="inline-flex items-center gap-2 rounded-xl bg-white px-4 py-2.5 text-sm font-bold text-indigo-700 shadow-sm transition hover:bg-indigo-50 disabled:opacity-70"
                 >
                   <Sparkles className="h-4 w-4" />
-                  {seedingStarter ? 'Saving Starter Pack...' : 'Save Starter Pack to My Account'}
+                  {seedingStarter
+                    ? 'Saving Starter Pack...'
+                    : 'Save Starter Pack to My Account'}
                 </button>
+              </div>
+            )}
+
+            {/* Leech coaching banner when viewing Leeches */}
+            {smartFilter === 'leeches' && filteredCards.length > 0 && (
+              <div className="flex items-start gap-3 rounded-2xl bg-amber-50 p-4 text-sm text-amber-900 ring-1 ring-amber-200">
+                <Flame className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+                <div>
+                  <p className="font-bold">Memory Bottlenecks (Leeches)</p>
+                  <p className="mt-0.5 text-xs leading-relaxed text-amber-800">
+                    These sentences were missed 3 or more times. Memory science shows swapping in a
+                    more exaggerated or personal visual illustration—or breaking down the idiom in
+                    the memory note—dramatically boosts recall.
+                  </p>
+                </div>
               </div>
             )}
 
@@ -831,7 +1002,7 @@ export default function App() {
             {/* Search & Active Filter Bar */}
             {activeCards.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="relative flex-1 min-w-[220px]">
+                <div className="relative min-w-[220px] flex-1">
                   <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                   <input
                     type="search"
@@ -853,6 +1024,17 @@ export default function App() {
               <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
                 {filteredCards.map((card) => {
                   const deck = deckMap.get(card.deckId);
+                  const dueBadge = formatDueBadge(card);
+                  const leech = isCardLeech(card);
+                  const badgeToneClass =
+                    dueBadge.tone === 'indigo'
+                      ? 'bg-indigo-600 text-white'
+                      : dueBadge.tone === 'amber'
+                        ? 'bg-amber-500 text-white'
+                        : dueBadge.tone === 'emerald'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-700 text-white';
+
                   return (
                     <article
                       key={card.id}
@@ -864,12 +1046,19 @@ export default function App() {
                           className="aspect-[10/7] w-full rounded-xl"
                           emptyLabel="Click Edit to add SVG visual"
                         />
-                        {card.mastered && (
-                          <span className="absolute right-5 top-5 inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-bold text-white shadow-sm">
-                            <CheckCircle2 className="h-3 w-3" />
-                            Recalled
+                        <div className="absolute right-5 top-5 flex flex-col items-end gap-1">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold shadow-sm ${badgeToneClass}`}
+                          >
+                            {dueBadge.label}
                           </span>
-                        )}
+                          {leech && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-2.5 py-0.5 text-[10px] font-bold text-white shadow-sm">
+                              <Flame className="h-3 w-3" />
+                              Leech ({card.fsrs.lapses})
+                            </span>
+                          )}
+                        </div>
                       </div>
 
                       <div className="flex flex-1 flex-col justify-between p-4">
