@@ -260,7 +260,12 @@ export default function App() {
               deckId: String(data.deckId || ''),
               grade,
               dayKey: String(data.dayKey || ''),
-              recallMode: data.recallMode === 'type' ? 'type' : 'flip',
+              recallMode:
+                data.recallMode === 'speak'
+                  ? 'speak'
+                  : data.recallMode === 'type'
+                    ? 'type'
+                    : 'flip',
               accuracy: Number(data.accuracy ?? -1),
               createdAt: data.createdAt?.toDate?.() || null,
             };
@@ -553,13 +558,14 @@ export default function App() {
       const deckIdByName = new Map<string, string>();
       decks.forEach((d) => deckIdByName.set(d.name.trim().toLowerCase(), d.id));
 
-      // Create any decks missing from the user's account first
+      // Create any decks missing from the user's account first (chunked <= 400)
       const missingDecks = parsed.decks.filter(
         (d) => !deckIdByName.has(d.name.trim().toLowerCase())
       );
-      if (missingDecks.length > 0) {
+      const DECK_CHUNK = 400;
+      for (let start = 0; start < missingDecks.length; start += DECK_CHUNK) {
         const deckBatch = writeBatch(db);
-        for (const d of missingDecks) {
+        for (const d of missingDecks.slice(start, start + DECK_CHUNK)) {
           const ref = doc(collection(db, 'decks'));
           deckIdByName.set(d.name.trim().toLowerCase(), ref.id);
           deckBatch.set(ref, {
@@ -574,33 +580,47 @@ export default function App() {
         await deckBatch.commit();
       }
 
-      // Write cards in safe chunks (<= 400 per Firestore batch)
+      // Write cards in safe chunks (<= 400 cards AND <= 10 distinct decks per batch)
       const initialFsrs = serializeFsrsForFirestore(createInitialFsrsState());
-      const CHUNK = 400;
-      for (let start = 0; start < parsed.cards.length; start += CHUNK) {
-        const cardBatch = writeBatch(db);
-        const slice = parsed.cards.slice(start, start + CHUNK);
-        for (const card of slice) {
-          const targetDeckId =
-            deckIdByName.get(card.deckName.trim().toLowerCase()) ||
-            Array.from(deckIdByName.values())[0];
-          const ref = doc(collection(db, 'cards'));
-          cardBatch.set(ref, {
-            ownerId: activeUser.uid,
-            deckId: targetDeckId,
-            sentence: card.sentence,
-            note: card.note,
-            tags: card.tags,
-            vectorSvg: card.vectorSvg,
-            vectorSource: card.vectorSource,
-            visualPrompt: card.visualPrompt,
-            reviewCount: 0,
-            mastered: false,
-            fsrs: initialFsrs,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+      let cardBatch = writeBatch(db);
+      let opsInBatch = 0;
+      const decksInBatch = new Set<string>();
+
+      for (const card of parsed.cards) {
+        const targetDeckId =
+          deckIdByName.get(card.deckName.trim().toLowerCase()) ||
+          Array.from(deckIdByName.values())[0];
+
+        const wouldExceedDecks =
+          !decksInBatch.has(targetDeckId) && decksInBatch.size >= 10;
+        if (opsInBatch >= 400 || wouldExceedDecks) {
+          await cardBatch.commit();
+          cardBatch = writeBatch(db);
+          opsInBatch = 0;
+          decksInBatch.clear();
         }
+
+        const ref = doc(collection(db, 'cards'));
+        cardBatch.set(ref, {
+          ownerId: activeUser.uid,
+          deckId: targetDeckId,
+          sentence: card.sentence,
+          note: card.note,
+          tags: card.tags,
+          vectorSvg: card.vectorSvg,
+          vectorSource: card.vectorSource,
+          visualPrompt: card.visualPrompt,
+          reviewCount: 0,
+          mastered: false,
+          fsrs: initialFsrs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        opsInBatch += 1;
+        decksInBatch.add(targetDeckId);
+      }
+
+      if (opsInBatch > 0) {
         await cardBatch.commit();
       }
 
@@ -720,6 +740,7 @@ export default function App() {
         updatedAt: serverTimestamp(),
       });
       const logRef = doc(collection(db, 'reviewLogs'));
+      const scoredMode = meta.recallMode === 'type' || meta.recallMode === 'speak';
       batch.set(logRef, {
         ownerId: auth.currentUser.uid,
         cardId: card.id,
@@ -727,7 +748,9 @@ export default function App() {
         grade,
         dayKey,
         recallMode: meta.recallMode,
-        accuracy: meta.recallMode === 'type' ? Math.max(0, Math.min(100, Math.round(meta.accuracy))) : -1,
+        accuracy: scoredMode
+          ? Math.max(0, Math.min(100, Math.round(meta.accuracy)))
+          : -1,
         createdAt: serverTimestamp(),
       });
       await batch.commit();

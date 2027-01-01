@@ -2,7 +2,7 @@ export type VectorSource = 'upload' | 'paste' | 'gallery' | 'ai' | 'none';
 
 export type FsrsCardStateCode = 0 | 1 | 2 | 3; // 0=New, 1=Learning, 2=Review, 3=Relearning
 export type FsrsGrade = 1 | 2 | 3 | 4; // 1=Again, 2=Hard, 3=Good, 4=Easy
-export type RecallMode = 'flip' | 'type';
+export type RecallMode = 'flip' | 'type' | 'speak';
 
 export interface FsrsMemoryState {
   due: Date;
